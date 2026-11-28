@@ -135,6 +135,23 @@ pub(crate) fn on() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// `VICTORY_AMBIENT_FLOOR=<level>` (with `VICTORY_AMBIENT` a number): the
+/// estimate of the diffuse light is at least that constant, shaded in
+/// creases as the constant stand-in is. The estimate follows the light the
+/// visible surfaces send out, which is direct light only: a room lit mostly
+/// by light that bounced (the prologue's cell, lit from one window) gets
+/// almost none and its people stay silhouettes. Unset or 0: no floor.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -229,7 +246,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float fill;
     float jump;
 };
 Texture2D<float> depth : register(t0);
@@ -445,6 +462,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
+    found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -595,6 +614,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[9] = most().to_bits();
     words[10] = air().to_bits();
+    if role == Role::Resolve {
+        words[11] = floor().to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
