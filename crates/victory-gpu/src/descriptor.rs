@@ -166,6 +166,60 @@ fn mirror(handle: u64) {
     }
 }
 
+/// Mirrors `count` descriptors copied to `dst`, `step` bytes apart, with
+/// one heap lookup, one pending lock and one batch of retirements and
+/// reclaims (upstream #3265). [`mirror`] took the `SHADER_HEAPS` lock,
+/// searched the heaps and locked `pending` once per slot.
+/// `VICTORY_COPY_MIRROR_BATCH=0`: slot by slot, as before.
+#[cfg(windows)]
+fn mirror_copy(dst: u64, count: u32, kind: u32, step: u64) {
+    let slot_by_slot = || {
+        for i in 0..u64::from(count) {
+            mirror(dst + i * step);
+        }
+    };
+    if count == 0 || !crate::toggled!("VICTORY_COPY_MIRROR_BATCH") {
+        return slot_by_slot();
+    }
+    let end = dst + u64::from(count) * step;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(start, limit, at)) = heaps
+        .iter()
+        .find(|&&(start, limit, _)| dst < limit && start < end)
+    else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+    // the `SHADER_HEAPS` lock we hold here.
+    let heap = unsafe { &*(at as *const Heap) };
+    let whole = dst >= start
+        && end <= limit
+        && kind == heap.desc.kind
+        && (dst - start) % step == 0
+        && heap.index(end - step).is_some();
+    let first = heap.index(dst).filter(|_| whole);
+    let Some(first) = first else {
+        // A range crossing a heap boundary or of another stride: each
+        // handle looked up on its own.
+        drop(heaps);
+        return slot_by_slot();
+    };
+    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    match heap.host.get() {
+        None => pending.extend(first..first + count),
+        Some(host) => {
+            drop(pending);
+            if let Some(host) = host {
+                let mut batch = host::SyncBatch::default();
+                for i in first..first + count {
+                    host.mirror_sync(i, start + u64::from(i) * step, &mut batch);
+                }
+                host.finish_sync(batch);
+            }
+        }
+    }
+}
+
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
 fn sync_on() -> bool {
@@ -1462,9 +1516,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
-        }
+        mirror_copy(dst, count, kind, step);
     }
 }
 
@@ -1749,6 +1801,47 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// A contiguous copy queues every slot before the host heap exists and
+    /// makes them on it after (upstream #3265).
+    #[cfg(windows)]
+    #[test]
+    fn descriptor_copies_mirror_batched_slots_before_and_after_host_creation() {
+        let null = std::ptr::null();
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 320,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let none = Placement {
+            address: 0,
+            size: 0,
+        };
+        let mut h = null;
+        assert_eq!(create(desc, none, &mut h), S_OK);
+        let dst = heap(h).start;
+        let mut source = vec![[0u64; 2]; 304];
+        let src = source.as_mut_ptr() as u64;
+        let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        for i in [0, 255, 256, 303] {
+            create_sampler(null, &sampler, src + i * 16);
+        }
+        copy_simple(null, 304, dst, src, SAMPLERS);
+        assert_eq!(heap(h).pending.lock().unwrap().len(), 304);
+        if crate::host::host().is_some() {
+            let host = heap(h).host().expect("host sampler heap");
+            for i in [0, 255, 256, 303] {
+                assert!(host.made(i), "slot {i} made from the queue");
+            }
+            copy_simple(null, 304, dst, src, SAMPLERS);
+            for i in [0, 255, 256, 303] {
+                assert!(host.made(i), "slot {i} made again by the batch");
+            }
+        }
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        drop(source);
     }
 
     #[test]
