@@ -1682,8 +1682,13 @@ fn other_blocks(at: usize, len: usize) -> Vec<usize> {
 /// session: "a texture picked by index changed after its upload with
 /// nothing to tell of it", every one of them with its blocks shown
 /// elsewhere, most found 2 to 100 frames late).
+/// `VICTORY_ALIAS_WRITES=0`: the range alone, as before.
 fn written_unseen(at: usize, len: usize) {
     crate::descriptor::host::remapped(at, len);
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_ALIAS_WRITES").is_some_and(|v| v == "0")) {
+        return;
+    }
     for other in other_blocks(at, len) {
         crate::descriptor::host::remapped(other, BLOCK);
     }
