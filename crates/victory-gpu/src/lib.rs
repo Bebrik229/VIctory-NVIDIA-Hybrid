@@ -108,6 +108,15 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 
+/// The F1 settings menu is shown (`host/menu.rs`): meanwhile the title gets no
+/// keyboard, stand-in pad or mouse look (read by the HLE input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keys `VICTORY_KEYS` holds down now, as virtual-key codes: set by the
+/// HLE input module when it reads that script, so the settings menu sees
+/// scripted keys too (its own thread only sees the real keyboard).
+pub static SCRIPTED_KEYS: std::sync::OnceLock<fn() -> Vec<u8>> = std::sync::OnceLock::new();
+
 #[cfg(windows)]
 pub use host::on_failure;
 

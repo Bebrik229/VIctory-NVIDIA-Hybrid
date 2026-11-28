@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -968,6 +968,37 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// What the title gets of the keyboard, the stand-in pad and the mouse pad
+/// while the F1 settings menu is open (`victory_gpu::SETTINGS_MENU_OPEN`):
+/// nothing (no keys, neutral pads), else all of it. The host is still read
+/// before this, so mouse-look motion is consumed and closing the menu makes
+/// no camera jump, and the stand-in and keyboard stay connected (a neutral
+/// pad is no reconnect). Host pads are not gated: a pad still works.
+fn menu_gate(open: bool, keys: Vec<KeyState>, stand_in: PadState, mouse: PadState) -> (Vec<KeyState>, PadState, PadState) {
+    if open { (Vec::new(), PadState::default(), PadState::default()) } else { (keys, stand_in, mouse) }
+}
+
+/// [`menu_gate`] with the menu's state, logging when it opens and closes and
+/// how many polls held something back meanwhile.
+fn menu_gate_logged(keys: Vec<KeyState>, stand_in: PadState, mouse: PadState) -> (Vec<KeyState>, PadState, PadState) {
+    static WAS_OPEN: AtomicBool = AtomicBool::new(false);
+    static HELD_BACK: AtomicU64 = AtomicU64::new(0);
+    let open = victory_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+    if open != WAS_OPEN.swap(open, Ordering::Relaxed) {
+        if open {
+            HELD_BACK.store(0, Ordering::Relaxed);
+            tracing::info!("settings menu open: keyboard, stand-in pad and mouse look held back from the title");
+        } else {
+            let held_back_polls = HELD_BACK.load(Ordering::Relaxed);
+            tracing::info!(held_back_polls, "settings menu closed: input to the title again");
+        }
+    }
+    if open && (!keys.is_empty() || stand_in != PadState::default() || mouse != PadState::default()) {
+        HELD_BACK.fetch_add(1, Ordering::Relaxed);
+    }
+    menu_gate(open, keys, stand_in, mouse)
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -1020,6 +1051,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keyboard(), source.mouse_pad())
         };
+        let (keys, stand_in, mouse) = menu_gate_logged(keys, stand_in, mouse);
         let events = self.state().poll(
             &self.devices,
             self.one_pad,
@@ -2159,9 +2191,12 @@ mod host {
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// `Left`, `Right` (the stand-in pad's table maps them to buttons), or
+    /// `F1` (the settings menu, which reads this script through
+    /// `victory_gpu::SCRIPTED_KEYS`).
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
+            let _ = victory_gpu::SCRIPTED_KEYS.set(scripted);
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
@@ -2174,6 +2209,7 @@ mod host {
                     "Down" => 0x28,
                     "Left" => 0x25,
                     "Right" => 0x27,
+                    "F1" => 0x70,
                     k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
                         k.as_bytes()[0].to_ascii_uppercase()
                     }
@@ -2329,6 +2365,28 @@ mod tests {
             virtual_key,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn menu_gate_holds_back_keyboard_and_mouse_while_open() {
+        let keys = vec![key(0x26)];
+        let stand_in = PadState {
+            buttons: A,
+            right_x: 0.5,
+            ..Default::default()
+        };
+        let mouse = PadState {
+            right_x: 0.3,
+            ..Default::default()
+        };
+        let (k, s, m) = menu_gate(true, keys.clone(), stand_in, mouse);
+        assert!(k.is_empty());
+        assert_eq!(s, PadState::default());
+        assert_eq!(m, PadState::default());
+        let (k, s, m) = menu_gate(false, keys.clone(), stand_in, mouse);
+        assert_eq!(k, keys);
+        assert_eq!(s, stand_in);
+        assert_eq!(m, mouse);
     }
 
     fn slot<F: Copy, T>(object: *const T, offset: usize) -> F {

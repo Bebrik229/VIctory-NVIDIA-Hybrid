@@ -278,6 +278,44 @@ if ($Quality) {
     $mode = 'Fast (RELAY=2, CARD_STEPS=2, TEXTURE_NO_WAIT=1)'
 }
 
+# The F1 menu's settings, saved in game: applied over the defaults above at every start
+# (an empty value removes the variable). VICTORY_MENU_CONSOLE is -Console.
+$SettingsFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $env:LOCALAPPDATA 'victory\victory-hybrid-settings.txt' }
+if (Test-Path $SettingsFile) {
+    $applied = @()
+    foreach ($line in Get-Content $SettingsFile) {
+        if ($line -notmatch '^\s*(VICTORY_[A-Z0-9_]+)\s*=\s*(.*?)\s*$') { continue }
+        $k = $Matches[1]
+        $v = $Matches[2]
+        if ($k -eq 'VICTORY_MENU_CONSOLE') {
+            if ($v -in @('series-s', 'series-x')) { $Console = $v }
+        } elseif ($v) {
+            Set-Item "Env:$k" $v
+        } else {
+            Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+        }
+        $applied += "$k=$v"
+    }
+    if ($applied.Count -gt 0) {
+        Write-Host "[run-nvidia-fast] F1 menu settings from ${SettingsFile}: $($applied -join ' ')"
+    }
+}
+# What the F1 menu shows and saves to, and how it starts this launcher again.
+$env:VICTORY_MENU_CONSOLE = $Console
+$env:VICTORY_MENU_FILE = $SettingsFile
+$env:VICTORY_MENU_PLAY = $PSCommandPath
+$menuArgs = @('-Console', $Console, '-Output', $Output, '-Scale', ([string]$Scale).Replace(',', '.'))
+foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir')) {
+    if ($PSBoundParameters.ContainsKey($name)) {
+        $value = (Get-Variable -Name $name -ValueOnly) -replace "'", "''"
+        $menuArgs += @("-$name", "'$value'")
+    }
+}
+if ($Quality) { $menuArgs += '-Quality' }
+if ($Hair) { $menuArgs += '-Hair' }
+if ($SmoothMotion) { $menuArgs += '-SmoothMotion' }
+$env:VICTORY_MENU_ARGS = $menuArgs -join ' '
+
 $LaunchExe = $ExePath
 if ($SmoothMotion) {
     $smPath = Join-Path (Split-Path $ExePath) 'victory_sm.exe'
@@ -287,7 +325,7 @@ if ($SmoothMotion) {
     $LaunchExe = $smPath
 }
 
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $($env:VICTORY_OUTPUT) | Scale: $($env:VICTORY_RENDER_SCALE) | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | Cache: $CacheDir | Log: $LogPath"
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $($env:VICTORY_OUTPUT) | Scale: $($env:VICTORY_RENDER_SCALE) | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }
