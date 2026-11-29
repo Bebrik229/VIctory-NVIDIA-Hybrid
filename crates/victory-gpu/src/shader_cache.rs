@@ -82,6 +82,9 @@ fn build() -> [u8; 32] {
             "VICTORY_ONE_MODE_PER_REGISTER",
             "VICTORY_SPILL_STRICT",
             "VICTORY_RDNA_FLOAT",
+            // The exact rewrites of `victory_shader::emit::cost`.
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
