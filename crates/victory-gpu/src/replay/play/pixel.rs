@@ -718,7 +718,9 @@ impl Player {
                             if s.x >= f.Width || s.y >= f.Height {
                                 return false;
                             }
-                            s.format = f.Format.0;
+                            // A 16-bit depth plane copies as R16_TYPELESS (53) and
+                            // holds D16_UNORM: read as R16_UNORM (56), not a half float.
+                            s.format = if f.Format.0 == 53 { 56 } else { f.Format.0 };
                         }
                         texel_bytes(s.format) > 0 && seen.insert(*s)
                     });
