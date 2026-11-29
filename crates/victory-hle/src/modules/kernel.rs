@@ -28,6 +28,61 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
+/// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`: the name is an address in the
+/// module.
+const FROM_ADDRESS: u32 = 4;
+
+/// What [`GetModuleHandleW`] answers, plus a module found by an address in
+/// it; `None` leaves it to the host.
+fn title_module(flags: u32, name: Option<String>, address: usize) -> Option<*mut c_void> {
+    if flags & FROM_ADDRESS != 0 {
+        return runtime::image_containing(address).map(|base| base as *mut c_void);
+    }
+    match name {
+        None => runtime::main_image().map(|base| base as *mut c_void),
+        Some(name) => find_module(&name, false),
+    }
+}
+
+fn give_module(out: *mut *mut c_void, module: *mut c_void) -> i32 {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if out.is_null() {
+        host::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: checked non-null; the title passes room for a handle.
+    unsafe { out.write(module) };
+    // A refused DLL is a null module, its error already set: not found.
+    i32::from(!module.is_null())
+}
+
+/// See [`GetModuleHandleW`]; title images and our console modules are not
+/// counted references (the pin and unchanged-count flags change nothing).
+pub extern "system" fn GetModuleHandleExW(
+    flags: u32,
+    name: *const u16,
+    out: *mut *mut c_void,
+) -> i32 {
+    let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| wide(name));
+    match title_module(flags, text, name as usize) {
+        Some(module) => give_module(out, module),
+        None => host::get_module_handle_ex_w(flags, name, out),
+    }
+}
+
+/// See [`GetModuleHandleExW`].
+pub extern "system" fn GetModuleHandleExA(
+    flags: u32,
+    name: *const u8,
+    out: *mut *mut c_void,
+) -> i32 {
+    let text = (flags & FROM_ADDRESS == 0 && !name.is_null()).then(|| narrow(name));
+    match title_module(flags, text, name as usize) {
+        Some(module) => give_module(out, module),
+        None => host::get_module_handle_ex_a(flags, name, out),
+    }
+}
+
 /// A NUL-terminated string from the title.
 fn narrow(text: *const u8) -> String {
     // SAFETY: the title passes a NUL-terminated string.
@@ -196,8 +251,25 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let api_sets = HOST_API_SETS
+        .iter()
+        .filter(|(host, _)| host.eq_ignore_ascii_case(file))
+        .flat_map(|(_, sets)| sets.iter().copied());
+    std::iter::once(file)
+        .chain(api_sets)
+        .find_map(|dll| crate::registry::lookup(dll, &symbol))
+        .map(|address| address as *mut c_void)
 }
+
+/// API sets the host implements in a DLL whose own name we do not serve,
+/// for [`host_override`]: a title that loads the API set by name gets the
+/// host DLL's handle. `user32.dll` is not in our modules' lists, since that
+/// would also make it a pseudo module the title could load, where it is
+/// refused now (the console has no `user32.dll`).
+const HOST_API_SETS: &[(&str, &[&str])] = &[(
+    "user32.dll",
+    &["ext-ms-win-rtcore-ntuser-window-l1-1-0.dll"],
+)];
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
@@ -239,6 +311,18 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
+}
+
+/// The title's `ExitProcess`: Windows tells every loaded DLL the process is
+/// ending before it goes; title images are mapped by us (prepared copies
+/// with no entry point and no TLS callbacks), so the OS loader tells them
+/// nothing and only our notices can. The CRT's atexit functions do not run,
+/// as Windows does not run them for `ExitProcess`.
+pub extern "system" fn ExitProcess(code: u32) -> ! {
+    tracing::warn!(code, from = %host::callers(), "title calls ExitProcess");
+    #[cfg(windows)]
+    victory_loader::exit_notices();
+    host::exit_process(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
@@ -451,6 +535,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(__p___argv),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
+            hle_export!(GetModuleHandleExW),
+            hle_export!(GetModuleHandleExA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
             hle_export!(LoadLibraryExA),
@@ -463,6 +549,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
             hle_export!(exit),
+            hle_export!(ExitProcess),
             hle_export!(abort),
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
@@ -487,9 +574,10 @@ mod host {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
+        GetModuleHandleExA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExA,
+        LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{ExitProcess, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -509,6 +597,16 @@ mod host {
     pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
         // SAFETY: see above.
         unsafe { GetModuleHandleA(name) }
+    }
+
+    pub(super) fn get_module_handle_ex_w(flags: u32, name: *const u16, out: *mut *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { GetModuleHandleExW(flags, name, out.cast()) }
+    }
+
+    pub(super) fn get_module_handle_ex_a(flags: u32, name: *const u8, out: *mut *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { GetModuleHandleExA(flags, name, out.cast()) }
     }
 
     pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
@@ -561,6 +659,11 @@ mod host {
     pub(super) fn exit(code: i32) -> ! {
         // SAFETY: see above.
         unsafe { crt_exit(code) }
+    }
+
+    pub(super) fn exit_process(code: u32) -> ! {
+        // SAFETY: see above; ends this process.
+        unsafe { ExitProcess(code) }
     }
 
     pub(super) fn abort() -> ! {
@@ -626,6 +729,14 @@ mod host {
         std::ptr::null_mut()
     }
 
+    pub(super) fn get_module_handle_ex_w(_: u32, _: *const u16, _: *mut *mut c_void) -> i32 {
+        0
+    }
+
+    pub(super) fn get_module_handle_ex_a(_: u32, _: *const u8, _: *mut *mut c_void) -> i32 {
+        0
+    }
+
     pub(super) fn load_library_ex_a(_: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
         std::ptr::null_mut()
     }
@@ -660,6 +771,10 @@ mod host {
         std::process::exit(code)
     }
 
+    pub(super) fn exit_process(code: u32) -> ! {
+        std::process::exit(code as i32)
+    }
+
     pub(super) fn abort() -> ! {
         std::process::abort()
     }
@@ -683,6 +798,33 @@ mod host {
 mod tests {
     use super::*;
 
+    /// A title image the host loader never saw is found by an address in it.
+    #[cfg(windows)]
+    #[test]
+    fn module_handle_ex_finds_title_images_by_address() {
+        // Just the headers the lookup reads: `e_lfanew` and `SizeOfImage`.
+        let mut image = vec![0u8; 0x2000];
+        image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        image[0xd0..0xd4].copy_from_slice(&0x2000u32.to_le_bytes());
+        let base = image.as_ptr() as usize;
+        runtime::set_image_path(base, std::path::Path::new("fake_title.dll"));
+        let mut out = std::ptr::null_mut();
+        let inside = (base + 0x1234) as *const u16;
+        assert_eq!(GetModuleHandleExW(FROM_ADDRESS | 2, inside, &mut out), 1);
+        assert_eq!(out as usize, base);
+        out = std::ptr::null_mut();
+        assert_eq!(GetModuleHandleExA(0, c"fake_title.dll".as_ptr().cast(), &mut out), 1);
+        assert_eq!(out as usize, base, "by name");
+        // A DLL the title is refused is not found, as by `GetModuleHandleW`.
+        out = base as *mut c_void;
+        assert_eq!(GetModuleHandleExW(0, w("wininet.dll").as_ptr(), &mut out), 0);
+        assert!(out.is_null());
+        let past = (base + 0x2000) as *const u8;
+        // Past the image: the host's answer (no module there).
+        assert_eq!(GetModuleHandleExA(FROM_ADDRESS, past, &mut out), 0);
+        runtime::forget_image(base);
+    }
+
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
     #[test]
@@ -703,7 +845,10 @@ mod tests {
 
     #[test]
     fn title_images_report_their_original_path() {
-        let base = 0x7000_0000_0000;
+        // Fake bases in these tests sit above every address a process allocates at,
+        // so a lookup by address (`runtime::image_containing`) never reads the
+        // headers they lack.
+        let base = 0x7fff_fffc_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
         let module = base as *mut c_void;
         let mut buf = [0xFFFFu16; 32];
@@ -782,12 +927,44 @@ mod tests {
         );
     }
 
+    /// Overrides served under an API set are found through the host DLL
+    /// the API set loads as: the window ones in user32, the registry ones
+    /// in kernelbase. `user32.dll` itself stays refused.
+    #[cfg(windows)]
+    #[test]
+    fn host_lookups_by_name_get_overrides_served_under_api_sets() {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW as HostLoadLibraryW;
+        let lookup = |dll, name| crate::registry::lookup(dll, name).unwrap();
+        let window_set = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let window = lookup(window_set, "CreateWindowExW");
+        let registry = lookup("api-ms-win-core-registry-l1-1-0.dll", "RegOpenKeyExW");
+        // SAFETY: loads a system DLL.
+        let user32 = unsafe { HostLoadLibraryW(w("user32.dll").as_ptr()) };
+        assert!(!user32.is_null());
+        let proc = |module, name: &CStr| GetProcAddress(module, name.as_ptr().cast()) as usize;
+        assert_eq!(proc(user32, c"CreateWindowExW"), window);
+        // What a title gets when it loads the API sets by name.
+        let api_set = LoadLibraryW(w(window_set).as_ptr());
+        assert_eq!(api_set, user32);
+        let kernelbase = LoadLibraryW(w("api-ms-win-core-registry-l1-1-0.dll").as_ptr());
+        assert_eq!(kernelbase, GetModuleHandleW(w("kernelbase.dll").as_ptr()));
+        assert_eq!(proc(kernelbase, c"RegOpenKeyExW"), registry);
+        let advapi32 = LoadLibraryW(w("advapi32.dll").as_ptr());
+        assert_eq!(proc(advapi32, c"RegOpenKeyExW"), registry);
+        // Names we do not override stay the host's.
+        let host = host::get_proc_address(user32, c"GetSystemMetrics".as_ptr().cast());
+        assert!(!host.is_null());
+        assert_eq!(proc(user32, c"GetSystemMetrics"), host as usize);
+        // Refused by name.
+        assert!(LoadLibraryW(w("user32.dll").as_ptr()).is_null());
+    }
+
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
-        let base = 0x7100_0000_0000usize;
+        let base = 0x7fff_fffd_0000usize;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));
         runtime::set_title_dll_loader(Box::new(|file| match file {
-            "late.dll" => Ok(Some(0x7200_0000_0000)),
+            "late.dll" => Ok(Some(0x7fff_fffe_0000)),
             "broken.dll" => Err("bad image".into()),
             _ => Ok(None),
         }));
@@ -801,12 +978,12 @@ mod tests {
         assert!(GetModuleHandleW(w("late.dll").as_ptr()).is_null());
         assert_eq!(
             LoadLibraryA(c"late".as_ptr().cast()) as usize,
-            0x7200_0000_0000
+            0x7fff_fffe_0000
         );
         assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
         // As data it runs no code, so the host loads it (and finds nothing).
         let data = LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2);
-        assert_ne!(data as usize, 0x7200_0000_0000);
+        assert_ne!(data as usize, 0x7fff_fffe_0000);
 
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
@@ -816,7 +993,7 @@ mod tests {
     /// No buffer: nothing written, the error says it was too small.
     #[test]
     fn a_title_image_name_into_no_buffer() {
-        let base = 0x7300_0000_0000;
+        let base = 0x7fff_ffff_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
         let module = base as *mut c_void;
         assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
