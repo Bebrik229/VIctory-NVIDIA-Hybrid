@@ -5001,7 +5001,13 @@ impl Host {
             tracing::info!(mesh, "host mesh shader support");
             // The title draws its world with mesh shaders: without them nothing of it is
             // drawn, and the launchers log warnings only, so say so there (#149).
-            if !mesh && !self.is_software() {
+            let software = self
+                .adapter
+                .as_ref()
+                // SAFETY: a plain query of the live adapter.
+                .and_then(|adapter| unsafe { adapter.GetDesc() }.ok())
+                .is_some_and(|desc| desc.VendorId == 0x1414);
+            if !mesh && !software {
                 if !tier {
                     tracing::warn!(
                         "this card has no D3D12 mesh shaders (Radeon RX 5000 and older, GeForce GTX 10 and \
