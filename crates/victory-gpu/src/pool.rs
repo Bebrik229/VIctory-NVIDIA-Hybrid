@@ -412,7 +412,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_optional_buffer_growth(BLOCK) {
+        if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
