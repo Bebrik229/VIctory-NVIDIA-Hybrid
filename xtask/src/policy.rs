@@ -235,7 +235,15 @@ fn longest_decimal_byte_array(content: &[u8]) -> usize {
         .skip(1)
         .filter_map(|tail| {
             let close = tail.iter().position(|&byte| byte == b']')?;
-            let array = tail[..close].trim_ascii();
+            // Row comments between the values do not make it less of an array.
+            let array: Vec<u8> = tail[..close]
+                .split(|&byte| byte == b'\n')
+                .flat_map(|line| {
+                    let end = line.windows(2).position(|pair| pair == b"//").unwrap_or(line.len());
+                    line[..end].iter().copied().chain([b' '])
+                })
+                .collect();
+            let array = array.trim_ascii();
             let values = array.strip_suffix(b",").unwrap_or(array);
             let mut count = 0;
             for value in values.split(|&byte| byte == b',') {
@@ -345,6 +353,13 @@ mod tests {
         let data = format!("const DATA: &[u8] = &[{}u8,\n];\n", values.join("_u8, "));
         assert_eq!(
             check("src/data.rs", data.as_bytes()),
+            [format!("{} decimal bytes in one array (embedded data?)", values.len())]
+        );
+
+        let rows: Vec<String> = values.chunks(16).map(|row| row.join(", ")).collect();
+        let commented = format!("const DATA: [u8; N] = [\n{},\n];\n", rows.join(", // row\n"));
+        assert_eq!(
+            check("src/data.rs", commented.as_bytes()),
             [format!("{} decimal bytes in one array (embedded data?)", values.len())]
         );
 
