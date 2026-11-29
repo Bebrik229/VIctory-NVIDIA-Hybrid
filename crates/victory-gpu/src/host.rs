@@ -3358,6 +3358,10 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// copies' pieces, microseconds of landing in all.
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Waits for landings given up with the line empty ([`relay_wait`]), since
+/// the start.
+static RELAY_IDLE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
 /// how many, from the front, can be landed when the card has reached
@@ -4315,6 +4319,17 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         _ => "waiting for landings: another reason",
     });
     while !done(&line) {
+        // Nothing left to land: no landing would wake this again (a range
+        // still pending that no flight in the line holds). The caller
+        // falls back to its own settle.
+        if line.line.is_empty() && !line.settling {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            RELAY_IDLE_WAITS.fetch_add(1, Ordering::Relaxed);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(why, "a wait for landings found the line empty and its wait not met; given up (counted in idle waits)");
+            }
+            break;
+        }
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
@@ -4585,6 +4600,10 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let idle = RELAY_IDLE_WAITS.load(Ordering::Relaxed);
+        if idle > 0 {
+            tracing::info!("waits for landings given up with nothing left to land: {idle} since the start");
+        }
         if send::own() {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5705,11 +5724,26 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            // The old one, too small, is let go first: its memory may be
+            // what the new one needs (the last fetch on it was waited for).
+            f.buffer = None;
+            f.buffer = self.fetch_buffer(total);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            if !crate::fetchmem::on() {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            }
+            // Not fatal: the pieces stay as they
+            // were in title memory until a later fetch of them, and the sends
+            // so far are older than that fetch, as when there is nothing to
+            // fetch.
+            crate::fetchmem::skipped("relay", total, pieces.len());
+            let after = match f.queue.is_some() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
+            return;
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -6024,11 +6058,18 @@ impl Host {
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = None;
+                work.fetched = self.fetch_buffer(total);
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                if !crate::fetchmem::on() {
+                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                }
+                // Not fatal: nothing is merged, and
+                // the pieces stay as they were in title memory until a later
+                // fetch of them.
+                crate::fetchmem::skipped("card back", total, pieces.len());
+                return;
             };
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
@@ -10508,17 +10549,27 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
+        let create = |buffer: &mut Option<ID3D12Resource>| {
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    buffer,
+                )
+            }
         };
+        let mut made = create(&mut buffer);
+        if made.is_err() && crate::fetchmem::on() {
+            // A small buffer must not cost the title its life: one more try after a moment, while the card
+            // retires what it holds; the caller goes on without a read back.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            buffer = None;
+            made = create(&mut buffer);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -11421,6 +11472,22 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
+    /// while the PC has room, smaller ones when host memory pressure
+    /// is on or the system turns it down, and one more try of the
+    /// least after a moment (the card retires what it holds meanwhile).
+    /// `None` only when not even the least fits: the caller skips the fetch
+    /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
+    fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+        crate::fetchmem::buffer(
+            total,
+            crate::residency::pressured(),
+            |size| self.shared_buffer(size),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .map(|((buffer, data), size)| (buffer, data as usize, size))
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading

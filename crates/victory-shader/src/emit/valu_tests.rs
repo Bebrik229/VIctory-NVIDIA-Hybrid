@@ -2614,3 +2614,5 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
 }
+
+mod cost_checks;
