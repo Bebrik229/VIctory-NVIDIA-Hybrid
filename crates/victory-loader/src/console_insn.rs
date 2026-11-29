@@ -707,11 +707,12 @@ mod tests {
 
             RemoveVectoredExceptionHandler(handler);
             GUARDED.store(0, Relaxed);
-            // Free memory: the exception stays the title's.
+            // Free memory: the exception stays the title's. The first 64 KiB are never
+            // allocated; the page just freed could be another test's by now.
             VirtualFree(page as *mut _, 0, MEM_RELEASE);
             let mut context: CONTEXT = std::mem::zeroed();
             context.Rip = code as u64 + 16;
-            context.Rax = page as u64;
+            context.Rax = 0x1000;
             assert_eq!(emulate(&mut context), 0, "a clzero on free memory");
             VirtualFree(code as *mut _, 0, MEM_RELEASE);
         }
