@@ -760,8 +760,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    // upload of larger ones held too. With levels on demand `first` is 0
+    // for every view, but a committed fallback is still replaced by a copy
+    // with more levels (`crate::resource::want_level`): that one is another
+    // upload of the same list, told apart by the level its copy begins at.
+    let level = if first == 0 && crate::resource::held_copies() && !crate::resource::held_only() {
+        crate::resource::host_copy(resource).map_or(0, |copy| copy.base)
+    } else {
+        first
+    };
+    if !list.first_use(1 << 63 | (resource as usize) << 4 | level as usize & 15) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
