@@ -541,6 +541,52 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before), then the
+    /// lowest run of `n` freed ones. `None` if there is no such run.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        let first = free_run(used, len)?;
+        // A run that reaches past the last number given is not given again
+        // from there.
+        self.next_page = self.next_page.max(first + len);
+        Some(first)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 /// Where the title sees its pages: [`Physical::views`] the other way.
 /// Locked apart from them, and only for a moment ([`PAGES`]).
 #[derive(Default)]
@@ -627,8 +673,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -1132,6 +1178,8 @@ fn arrange(base: usize, pages: &[usize]) {
         {
             slice.index = have;
             owner.insert(have, other);
+        } else {
+            owner.remove(&have);
         }
         if let Some(slice) = table.pages.get_mut(number) {
             slice.index = want;
@@ -2147,6 +2195,29 @@ mod tests {
     }
 
     #[test]
+    fn arrange_clears_stale_owner_when_target_slice_is_unowned() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        let pages = allocate(4);
+        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // Free slice 1 so `want = 1` has no owner in the section.
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        // Moving `pages[2]` from slice 2 -> 1 leaves slice 2 unowned; the next
+        // iteration moving `pages[3]` from slice 3 -> 2 must not clobber `pages[2]`.
+        arrange(at(1) as usize, &pages[2..]);
+        assert_eq!([index(pages[2]), index(pages[3])], [Some(1), Some(2)]);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
+        assert_eq!(XMemFreePhysicalPages(2, pages[2..].as_ptr()), 1);
+    }
+
+    #[test]
     fn physical_pages_map_alias_and_unmap() {
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -2670,5 +2741,47 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before.
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then the lowest free run, still packed into 21 bits.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.take(usize::MAX), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+    #[test]
+    fn a_freed_run_that_ends_past_the_last_number_given_is_not_given_twice() {
+        let last = PAGE_LIMIT - 2 * FRAMES;
+        // Every number below the last given is in use, but the one before it.
+        let used = (FIRST_PAGE..last - FRAMES).step_by(FRAMES);
+        assert_eq!(free_run(used.clone(), 3 * FRAMES), Some(last - FRAMES));
+        assert_eq!(free_run(used, 4 * FRAMES), None);
+        let mut table = Pages {
+            next_page: last,
+            pages: HashMap::new(),
+        };
+        // No page is known here, so the run is the lowest numbers: it ends
+        // before the last given, which stays where it was.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.next_page, last);
+        // One that ends past it moves it, so the numbers are not given again.
+        table.next_page = FIRST_PAGE + FRAMES;
+        let whole = (PAGE_LIMIT - FIRST_PAGE) / FRAMES;
+        assert_eq!(table.take(whole), Some(FIRST_PAGE));
+        assert_eq!(table.next_page, PAGE_LIMIT);
     }
 }

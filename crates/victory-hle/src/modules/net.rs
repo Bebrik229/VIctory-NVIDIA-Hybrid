@@ -179,8 +179,7 @@ fn reachable_name(name: Option<String>) -> bool {
 fn resolvable(name: Option<String>) -> bool {
     match name {
         Some(name)
-            if !(name.is_empty()
-                || name.eq_ignore_ascii_case("localhost")
+            if !(name.eq_ignore_ascii_case("localhost")
                 || name.parse::<IpAddr>().is_ok()) =>
         {
             once("network name lookup blocked", name);
@@ -1021,6 +1020,13 @@ mod tests {
             1
         );
         close(u);
+
+        // An empty name is not NULL: Winsock can return host interface addresses.
+        let mut empty_result = null;
+        assert_eq!(getaddrinfo(c"".as_ptr(), std::ptr::null(), std::ptr::null(), &mut empty_result), WSAHOST_NOT_FOUND);
+        assert!(empty_result.is_null());
+        assert_eq!(GetAddrInfoW([0u16].as_ptr(), std::ptr::null(), std::ptr::null(), &mut empty_result), WSAHOST_NOT_FOUND);
+        assert!(empty_result.is_null());
 
         // Forward and reverse lookups.
         let mut result = null;

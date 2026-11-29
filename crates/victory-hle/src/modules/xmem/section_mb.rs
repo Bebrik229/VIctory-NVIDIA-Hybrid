@@ -102,8 +102,11 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
         victory_gpu::title_memory_section(section.handle as usize, bytes, on_wine());
     }
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        // The title keeps 21 bits of a number (`FRAMES`). The sections made
+        // close with `sections`.
+        return Err(std::io::Error::other("out of page numbers"));
+    };
     let mut number = first;
     for section in &sections {
         for index in 0..section.pages {

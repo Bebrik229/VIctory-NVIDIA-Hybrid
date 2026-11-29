@@ -398,7 +398,11 @@ pub(crate) fn round_mark() -> u64 {
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    if len == 0 {
+        return false;
+    }
+    let from = at as u64;
+    let to = from.saturating_add(len as u64);
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
@@ -2001,5 +2005,36 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn in_shader_heap_rejects_empty_ranges_and_saturates_length() {
+        let mut memory = vec![0u8; 64 * 32];
+        let address = memory.as_mut_ptr() as usize;
+        let desc = HeapDesc {
+            kind: 0,
+            count: 64,
+            flags: 1,
+            nodes: 1,
+        };
+        let mut h = std::ptr::null();
+        assert_eq!(
+            create(
+                desc,
+                Placement {
+                    address: address as u64,
+                    size: 64 * 32,
+                },
+                &mut h,
+            ),
+            S_OK
+        );
+        assert!(in_shader_heap(address + 32, 32));
+        assert!(!in_shader_heap(address + 32, 0));
+        assert!(!in_shader_heap(address, 0));
+        assert!(in_shader_heap(address + 32, usize::MAX));
+        assert!(!in_shader_heap(usize::MAX, 1));
+        assert_eq!(release(h), 0);
     }
 }

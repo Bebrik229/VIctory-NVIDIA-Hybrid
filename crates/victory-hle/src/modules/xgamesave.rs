@@ -666,7 +666,7 @@ extern "system" fn initialize_async(
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        Provider::open(&saves, text(config).as_deref()).map(|p| (give(p) as usize).to_ne_bytes().to_vec())
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -688,7 +688,7 @@ extern "system" fn quota_async(
 ) -> HRESULT {
     let result = get(provider)
         .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
+        .map(|p| (p.remaining() as i64).to_ne_bytes().to_vec());
     xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {

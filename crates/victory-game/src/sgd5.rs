@@ -112,19 +112,41 @@ fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
 
 /// The printable name that ends at `nul` and follows its length byte.
 fn name_before(file: &[u8], nul: usize) -> Option<&str> {
-    let run = file[..nul]
-        .iter()
-        .rposition(|b| !b.is_ascii_graphic())
-        .map_or(0, |p| p + 1);
-    // From 32 characters on, the length byte is printable too.
-    (run.saturating_sub(1)..nul)
-        .find(|&l| usize::from(file[l]) == nul - l)
-        .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+    let prefix = file.get(..nul)?;
+    // A single length byte includes the NUL, so only the last 255 bytes can match.
+    let start = nul.saturating_sub(u8::MAX as usize);
+    let candidates = (start..nul).filter_map(|l| {
+        let name = &prefix[l + 1..];
+        (usize::from(prefix[l]) == nul - l && !name.is_empty()
+            && name.iter().all(u8::is_ascii_graphic))
+            .then(|| std::str::from_utf8(name).ok()).flatten()
+    });
+    let identifier = |name: &&str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let stage = |name: &&str| ["VS_", "PS_", "CS_", "MS_", "AS_", "GS_", "HS_", "DS_", "LIB_"]
+        .iter().any(|prefix| name.starts_with(prefix));
+    candidates.clone().filter(identifier).find(stage)
+        .or_else(|| candidates.clone().find(identifier))
+        .or_else(|| candidates.into_iter().next())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_before_prefers_shader_identifier_over_length_collision() {
+        for len in 32..=125 {
+            let name = format!("PS_{}", "x".repeat(len - 3));
+            for previous in 0..=255u8 {
+                let mut bytes = vec![0, previous, (len + 1) as u8];
+                bytes.extend_from_slice(name.as_bytes());
+                assert_eq!(name_before(&bytes, bytes.len()), Some(name.as_str()));
+            }
+        }
+        let bytes = b"\x08PS-test";
+        assert_eq!(name_before(bytes, bytes.len()), Some("PS-test"));
+        assert_eq!(name_before(bytes, bytes.len() + 1), None);
+    }
 
     fn record_bytes(name: &str, kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; zlib_rs::compress_bound(payload.len())];

@@ -1,45 +1,75 @@
-//! Fingerprints the shader translator, so that cached translations
-//! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything.
+//! Fingerprints the translator independently of the checkout path and CRLF.
+use std::{fs, io::{self, Read}, path::Path};
 
-use std::path::{Path, PathBuf};
-
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files(&path, out);
+fn files(root: &Path, dir: &str, names: &mut Vec<String>, watch: &mut Vec<String>) -> io::Result<()> {
+    watch.push(dir.to_owned());
+    for entry in fs::read_dir(root.join(dir))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| io::Error::other("non-UTF-8 translator path"))?;
+        let relative = format!("{dir}/{name}");
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            files(root, &relative, names, watch)?;
+        } else if kind.is_file() {
+            names.push(relative);
         } else {
-            out.push(path);
+            return Err(io::Error::other(format!("unsupported translator input: {relative}")));
         }
     }
+    Ok(())
 }
 
-fn main() {
-    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let crates = here.join("..");
-    let root = crates.join("..");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
-        crates.join("victory-shader/Cargo.toml"),
-        here.join("src/shader_cache.rs"),
-        root.join("Cargo.lock"),
-        root.join("rust-toolchain.toml"),
-    ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
-    all.sort();
-    let mut hash = blake3::Hasher::new();
-    for path in &all {
-        println!("cargo:rerun-if-changed={}", path.display());
-        // Names and line endings as they are in every checkout.
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
-        hash.update(name.as_bytes());
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+fn normalize_crlf(bytes: &mut Vec<u8>) {
+    let mut read = 0;
+    let mut write = 0;
+    while read < bytes.len() {
+        if bytes[read] == b'\r' && bytes.get(read + 1) == Some(&b'\n') {
+            read += 1;
+        }
+        bytes[write] = bytes[read];
+        read += 1;
+        write += 1;
     }
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    bytes.truncate(write);
+}
+
+fn frame(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+pub fn fingerprint(root: &Path) -> io::Result<(blake3::Hash, Vec<String>)> {
+    let mut names = [
+        "crates/victory-shader/Cargo.toml", "crates/victory-gpu/src/shader_cache.rs",
+        "Cargo.lock", "rust-toolchain.toml",
+    ].map(str::to_owned).to_vec();
+    let mut watch = vec!["crates/victory-gpu/build.rs".to_owned()];
+    files(root, "crates/victory-shader/src", &mut names, &mut watch)?;
+    names.sort_unstable();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"victory-translator-inputs-v2\0");
+    hash.update(&(names.len() as u64).to_le_bytes());
+    let mut bytes = Vec::new();
+    for name in names {
+        bytes.clear();
+        fs::File::open(root.join(&name))?.read_to_end(&mut bytes)?;
+        normalize_crlf(&mut bytes);
+        frame(&mut hash, name.as_bytes());
+        frame(&mut hash, &bytes);
+        watch.push(name);
+    }
+    Ok((hash.finalize(), watch))
+}
+
+fn main() -> io::Result<()> {
+    let here = std::env::var_os("CARGO_MANIFEST_DIR")
+        .ok_or_else(|| io::Error::other("CARGO_MANIFEST_DIR missing"))?;
+    let root = Path::new(&here).join("../..");
+    let (hash, watch) = fingerprint(&root)?;
+    for path in watch {
+        println!("cargo:rerun-if-changed={}", root.join(path).display());
+    }
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.to_hex());
+    Ok(())
 }

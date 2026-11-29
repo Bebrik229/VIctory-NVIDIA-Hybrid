@@ -71,7 +71,7 @@ extern "system" fn udp_port(_: This, out: *mut u16) -> HRESULT {
 static PORT: u8 = 0;
 
 extern "system" fn udp_port_async(_: This, block: *mut AsyncBlock) -> HRESULT {
-    xasync::finished_with(block, (&raw const PORT).cast(), Ok(xasync::bytes(UDP_PORT)))
+    xasync::finished_with(block, (&raw const PORT).cast(), Ok(UDP_PORT.to_ne_bytes().to_vec()))
 }
 extern "system" fn udp_port_result(_: This, block: *mut AsyncBlock, out: *mut u16) -> HRESULT {
     xasync::result(block, (&raw const PORT).cast(), out)

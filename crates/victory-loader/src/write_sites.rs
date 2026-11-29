@@ -238,7 +238,10 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
         let Ok(offset) = usize::from_str_radix(offset.trim_start_matches("0x"), 16) else {
             continue;
         };
-        if !image.eq_ignore_ascii_case(name) || offset + 16 > size || !seen.insert(offset) {
+        if !image.eq_ignore_ascii_case(name)
+            || offset.checked_add(16).is_none_or(|end| end > size)
+            || !seen.insert(offset)
+        {
             continue;
         }
         let at = base + offset;
@@ -473,5 +476,13 @@ mod tests {
             f(data);
             assert_eq!(data.add(0x31).read(), 0x83);
         }
+    }
+
+    #[test]
+    fn overflowing_offsets_are_ignored() {
+        let buf = [0u8; 64];
+        let list = format!("t.dll {:x}\nt.dll 0x{:x}\n", usize::MAX, usize::MAX - 8);
+        // SAFETY: `buf` is valid for its length and no entry lies inside it.
+        assert_eq!(unsafe { apply("t.dll", buf.as_ptr() as usize, buf.len(), &list) }, 0);
     }
 }

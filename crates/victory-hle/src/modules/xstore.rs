@@ -100,7 +100,7 @@ extern "system" fn entitled_products_async(
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
-        Ok(xasync::bytes(handle(&QUERY))),
+        Ok((handle(&QUERY) as usize).to_ne_bytes().to_vec()),
     )
 }
 extern "system" fn query_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
@@ -128,7 +128,7 @@ fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
     xasync::finished_with(
         block,
         (&raw const LICENSE_CALL).cast(),
-        Ok(xasync::bytes(license)),
+        Ok((license as usize).to_ne_bytes().to_vec()),
     )
 }
 /// Only the game's own package is installed, so only its licence is valid.
@@ -175,6 +175,29 @@ pub struct GameLicense {
     pub expiration: i64,
 }
 
+impl GameLicense {
+    /// Encode the C ABI field by field; all padding stays initialized to zero.
+    fn encoded(&self) -> Vec<u8> {
+        let mut bytes = vec![0; size_of::<Self>()];
+        macro_rules! field {
+            ($name:ident, $value:expr) => {{
+                let value = $value;
+                let at = std::mem::offset_of!(Self, $name);
+                bytes[at..at + value.len()].copy_from_slice(&value);
+            }};
+        }
+        field!(sku_store_id, self.sku_store_id);
+        field!(is_active, [u8::from(self.is_active)]);
+        field!(is_trial_owned_by_this_user, [u8::from(self.is_trial_owned_by_this_user)]);
+        field!(is_disc_license, [u8::from(self.is_disc_license)]);
+        field!(is_trial, [u8::from(self.is_trial)]);
+        field!(trial_seconds_remaining, self.trial_seconds_remaining.to_ne_bytes());
+        field!(trial_unique_id, self.trial_unique_id);
+        field!(expiration, self.expiration.to_ne_bytes());
+        bytes
+    }
+}
+
 /// A full, active licence for the game's SKU (`<store id>/0010`, the
 /// store's first SKU), not a trial, without expiry.
 fn game_license() -> GameLicense {
@@ -195,7 +218,7 @@ fn game_license() -> GameLicense {
 }
 
 extern "system" fn game_license_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
-    let license = xasync::bytes(game_license());
+    let license = game_license().encoded();
     xasync::finished_with(block, (&raw const GAME_LICENSE).cast(), Ok(license))
 }
 extern "system" fn game_license_result(
@@ -615,5 +638,27 @@ mod tests {
             query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
             E_INVALIDARG
         );
+    }
+}
+
+#[cfg(test)]
+mod license_encoding_tests {
+    use super::GameLicense;
+
+    #[test]
+    fn game_license_encoding_initializes_padding() {
+        let license = GameLicense {
+            sku_store_id: [42; 18], is_active: true,
+            is_trial_owned_by_this_user: false, is_disc_license: true, is_trial: false,
+            trial_seconds_remaining: 123, trial_unique_id: [7; 64], expiration: -456,
+        };
+        let bytes = license.encoded();
+        assert_eq!(bytes.len(), size_of::<GameLicense>());
+        assert_eq!(&bytes[..22], &[42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,42,1,0,1,0]);
+        let at = std::mem::offset_of!(GameLicense, trial_seconds_remaining);
+        assert!(bytes[22..at].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[at..at+4], &123u32.to_ne_bytes());
+        let at = std::mem::offset_of!(GameLicense, expiration);
+        assert_eq!(&bytes[at..at+8], &(-456i64).to_ne_bytes());
     }
 }
