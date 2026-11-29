@@ -527,7 +527,9 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 _ => one(Sym::Unknown),
             }
         };
-        let modifiers = v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+        // (a half an op_sel picks is not the low half the folds read)
+        let modifiers =
+            v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
         if name == "v_add_f64" {
             // Each lane adds its two pairs of dwords; a sum the simulation does not follow
             // leaves both dwords unknown.
