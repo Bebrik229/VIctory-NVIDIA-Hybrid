@@ -4995,10 +4995,26 @@ impl Host {
                         )
                         .is_ok()
             };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let tier = ok && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            let model_ok = ok && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = tier && model_ok;
             tracing::info!(mesh, "host mesh shader support");
+            // The title draws its world with mesh shaders: without them nothing of it is
+            // drawn, and the launchers log warnings only, so say so there (#149).
+            if !mesh && !self.is_software() {
+                if !tier {
+                    tracing::warn!(
+                        "this card has no D3D12 mesh shaders (Radeon RX 5000 and older, GeForce GTX 10 and \
+                         older): the title draws its world with them, so the world will not be drawn"
+                    );
+                } else {
+                    tracing::warn!(
+                        "this Direct3D 12 stops below shader model 6.6, which the translated mesh shaders \
+                         need, so the world will not be drawn. On Windows 10, build with \
+                         --features agility-sdk and run scripts\\get-agility-sdk.ps1 (README)"
+                    );
+                }
+            }
             mesh
         })
     }
