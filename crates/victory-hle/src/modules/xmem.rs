@@ -565,7 +565,11 @@ impl Pages {
         });
         let mut used: Vec<usize> = self.pages.keys().copied().collect();
         used.sort_unstable();
-        free_run(used, len)
+        let first = free_run(used, len)?;
+        // A run that reaches past the last number given is not given again
+        // from there.
+        self.next_page = self.next_page.max(first + len);
+        Some(first)
     }
 }
 
@@ -2758,5 +2762,26 @@ mod tests {
         assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
         let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
         assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
+    }
+    #[test]
+    fn a_freed_run_that_ends_past_the_last_number_given_is_not_given_twice() {
+        let last = PAGE_LIMIT - 2 * FRAMES;
+        // Every number below the last given is in use, but the one before it.
+        let used = (FIRST_PAGE..last - FRAMES).step_by(FRAMES);
+        assert_eq!(free_run(used.clone(), 3 * FRAMES), Some(last - FRAMES));
+        assert_eq!(free_run(used, 4 * FRAMES), None);
+        let mut table = Pages {
+            next_page: last,
+            pages: HashMap::new(),
+        };
+        // No page is known here, so the run is the lowest numbers: it ends
+        // before the last given, which stays where it was.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.next_page, last);
+        // One that ends past it moves it, so the numbers are not given again.
+        table.next_page = FIRST_PAGE + FRAMES;
+        let whole = (PAGE_LIMIT - FIRST_PAGE) / FRAMES;
+        assert_eq!(table.take(whole), Some(FIRST_PAGE));
+        assert_eq!(table.next_page, PAGE_LIMIT);
     }
 }
