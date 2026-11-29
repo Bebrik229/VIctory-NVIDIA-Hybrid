@@ -217,6 +217,18 @@ fn run_cases_on(
     devices: &[(&str, bool)],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
+    run_buffer_cases_on(shader, cases, devices, 1, |label, i, inputs, out| {
+        check(label, i, inputs, out[0]);
+    });
+}
+
+fn run_buffer_cases_on(
+    shader: &HostShader,
+    cases: &[[u32; 4]],
+    devices: &[(&str, bool)],
+    dwords: u32,
+    mut check: impl FnMut(&str, usize, [u32; 4], &[u32]),
+) {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for &(label, warp) in devices {
@@ -245,13 +257,13 @@ fn run_cases_on(
                     &pso,
                     &Dispatch {
                         roots: vec![(0, Root::Constants(ud))],
-                        views: &[View::RawUav(1)],
+                        views: &[View::RawUav(dwords)],
                         samplers: &[],
                         groups: [1, 1, 1],
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-            check(label, i, inputs, out[0][0]);
+            check(label, i, inputs, &out[0]);
         }
         ran += 1;
     }
@@ -261,6 +273,76 @@ fn run_cases_on(
         return;
     }
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
+}
+
+#[test]
+fn signed_scalar_arithmetic_preserves_scc() {
+    // Assembled with LLVM MC for gfx1030. First exercise the unchanged
+    // unsigned carry path, which also runs when signed lowering fails.
+    let devices = [("hardware", false)];
+    let unsigned = build_valu_cs(&[
+        0x8006_0100, // s_add_u32 s6, s0, s1
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
+        0x7E00_0207, // v_mov_b32 v0, s7
+    ]);
+    run_buffer_cases_on(&unsigned, &[[u32::MAX, 1, 0, 0]], &devices, 2, |backend, _, _, got| {
+        eprintln!("{backend}: unsigned carry control readback={got:08x?}");
+        assert_eq!(got, [1, 0], "{backend}: unsigned carry and sum");
+    });
+
+    // Capture SCC after each arithmetic operation. Word 0 contains the
+    // four packed flags. Words 1 through 4 contain the arithmetic results.
+    let shader = build_valu_cs(&[
+        0x8106_0100, // s_add_i32 s6, s0, s1
+        0x8507_8081, // s_cselect_b32 s7, 1, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0004, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:4
+        0x8186_0100, // s_sub_i32 s6, s0, s1
+        0x850C_8082, // s_cselect_b32 s12, 2, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0008, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:8
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xB786_0001, // s_addk_i32 s6, 1
+        0x850C_8084, // s_cselect_b32 s12, 4, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_000C, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:12
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0xBE86_0300, // s_mov_b32 s6, s0
+        0xB786_FFFF, // s_addk_i32 s6, -1
+        0x850C_8088, // s_cselect_b32 s12, 8, 0
+        0x7E0A_0206, // v_mov_b32 v5, s6
+        0xE070_0010, 0x8002_0500, // buffer_store_dword v5, off, s[8:11], 0 offset:16
+        0x8807_0C07, // s_or_b32 s7, s7, s12
+        0x7E00_0207, // v_mov_b32 v0, s7
+    ]);
+    let cases = [
+        (i32::MAX, 1),
+        (i32::MAX, -1),
+        (i32::MIN, 1),
+        (i32::MIN, -1),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, i32::MIN),
+        (0, i32::MIN),
+        (-1, 1),
+        (0, 1),
+        (1, -1),
+        (0, 0),
+    ];
+    let inputs = cases.map(|(a, b)| [a as u32, b as u32, 0, 0]);
+    run_buffer_cases_on(&shader, &inputs, &devices, 5, |backend, i, _, got| {
+        let (a, b) = cases[i];
+        let (sum, add) = a.overflowing_add(b);
+        let (difference, sub) = a.overflowing_sub(b);
+        let (incremented, inc) = a.overflowing_add(1);
+        let (decremented, dec) = a.overflowing_add(-1);
+        let scc = u32::from(add) | u32::from(sub) << 1 | u32::from(inc) << 2 | u32::from(dec) << 3;
+        let expected = [scc, sum as u32, difference as u32, incremented as u32, decremented as u32];
+        eprintln!("{backend}: a={a} b={b} SCC readback={got:08x?} expected={expected:08x?}");
+        assert_eq!(got, expected, "{backend}: a={a} b={b}");
+    });
 }
 
 #[test]
@@ -294,6 +376,32 @@ fn scalar_quad_masks_pack_nibbles_and_set_scc() {
     run_cases(&high, &inputs, |backend, _, _, got| {
         assert_eq!(got, 0, "{backend}: high dword");
     });
+}
+
+/// `s_min` and `s_max` set SCC to the comparison of their operands: also when the result is
+/// zero, and not when the operands are equal.
+#[test]
+fn scalar_min_max_pass_the_comparison_to_conditional_select() {
+    // The flags of s_min_i32, s_min_u32, s_max_i32, s_max_u32.
+    let cases = [
+        ([0, 5, 0, 0], [1, 1, 0, 0]),
+        ([5, 0, 0, 0], [0, 0, 1, 1]),
+        ([7, 7, 0, 0], [0, 0, 0, 0]),
+        ([u32::MAX, 1, 0, 0], [1, 0, 0, 1]),
+        ([1, 0x8000_0000, 0, 0], [0, 1, 1, 0]),
+        ([0x8000_0000, 0, 0, 0], [1, 0, 0, 1]),
+    ];
+    let inputs = cases.map(|(input, _)| input);
+    for (column, opcode) in (0x06..=0x09).enumerate() {
+        let shader = build_valu_cs(&[
+            sop2(opcode, 2, 0, 1),   // s_min/max s2, s0, s1
+            sop2(0x0A, 3, 129, 128), // s_cselect_b32 s3, 1, 0
+            vop1(1, 0, sgpr(3)),     // v_mov_b32 v0, s3
+        ]);
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            assert_eq!(got, cases[i].1[column], "{backend}, opcode {opcode:#x}, case {i}");
+        });
+    }
 }
 
 fn is_f16_nan(bits: u16) -> bool {
@@ -2134,7 +2242,10 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
 /// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
-fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
+fn build_table_typed_cs(
+    body: &[u32],
+    used: Vec<UsedResource>,
+) -> Result<HostShader, crate::ShaderError> {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
     words.extend_from_slice(body);
@@ -2174,8 +2285,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })
-    .expect("lower");
+    })?;
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -2192,7 +2302,65 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         let mut copy = shader.dxil.clone();
         v.validate(&mut copy).expect("DXIL validation failed");
     }
-    shader
+    Ok(shader)
+}
+
+fn table_buffer(kind: ResourceType, entry: u32) -> UsedResource {
+    UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 8 * entry,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 0,
+    }
+}
+
+#[test]
+fn cbv_byte_and_halfword_loads_read_the_addressed_bytes() {
+    let mut body = s_load_dwordx4_off(8, 4, 0).to_vec(); // input at table[0]
+    body.extend(s_load_dwordx4_off(12, 4, 32)); // raw UAV at table[1]
+    // Each thread reads at byte 12 + thread id. Thread 3's halfword spans
+    // two 16-byte constant-buffer rows. Keep all four results in v[2:5].
+    for (dst, op) in [(2, 0x08), (3, 0x09), (4, 0x0a), (5, 0x0b)] {
+        body.extend([0xe000_1000 | op << 18 | 12, 0x8002_0000 | dst << 8]);
+    }
+    body.push(0x340c_0084); // v_lshlrev_b32 v6, 4, v0
+    body.extend([0xe078_1000, 0x8003_0206]); // store v[2:5] at byte v6
+    let mut data = [0u32; 64]; // one 256-byte D3D12 CBV
+    data[3] = 0x807f_fe01;
+    data[4] = 0x1234_56ab;
+    let expected = [
+        1, 1, 0xfe01, 0xffff_fe01,
+        0xfe, 0xffff_fffe, 0x7ffe, 0x7ffe,
+        0x7f, 0x7f, 0x807f, 0xffff_807f,
+        0x80, 0xffff_ff80, 0xab80, 0xffff_ab80,
+    ];
+    let raw = View::Buffer { data: &data, stride: super::host::Stride::Raw };
+    for (kind, input) in [(ResourceType::Srv, raw), (ResourceType::Cbv, View::Cbv(&data))] {
+        let used = vec![table_buffer(kind, 0), table_buffer(ResourceType::Uav, 1)];
+        let shader = build_table_typed_cs(&body, used).expect("lower");
+        let results = super::waterfall_tests::run(&shader, &[input, View::RawUav(16)]);
+        assert!(!results.is_empty(), "no SM 6.6 device available");
+        for (backend, words) in results {
+            assert_eq!(words, expected, "{backend} {kind:?} readback");
+        }
+    }
+}
+
+#[test]
+fn cbv_writes_report_the_instruction_offset() {
+    for op in [0x18, 0x32] { // buffer_store_byte and buffer_atomic_add
+        let mut body = s_load_dwordx4_off(8, 4, 0).to_vec();
+        body.extend([0xe000_1000 | op << 18, 0x8002_0000]);
+        let used = vec![table_buffer(ResourceType::Cbv, 0)];
+        assert!(matches!(
+            build_table_typed_cs(&body, used),
+            Err(crate::ShaderError::Unsupported { offset: 12, what: "a write through a constant buffer view" })
+        ), "opcode {op:#x}");
+    }
 }
 
 /// `compute_graph_ops` (facial lip-sync & wrapped submesh solver) binds
@@ -2250,7 +2418,7 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
             slot: 0,
         })
         .collect();
-    let shader = build_table_typed_cs(&body, used);
+    let shader = build_table_typed_cs(&body, used).expect("lower");
     assert!(
         shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
         "table typed d16 shader should request SLOT_TABLE_STRIDES"
@@ -2391,7 +2559,7 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             slot: 0,
         },
     ];
-    let shader = build_table_typed_cs(&body, used);
+    let shader = build_table_typed_cs(&body, used).expect("lower");
     // Non-d16 typed loads stay untouched (no SLOT_TABLE_STRIDES root SRV, no
     // CFG branches) so non-d16 pixel/mesh/particle/skinning shaders keep
     // identical DXIL and pipeline cache keys while still preserving raw bits.
