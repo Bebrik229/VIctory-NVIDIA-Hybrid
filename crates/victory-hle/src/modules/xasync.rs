@@ -915,12 +915,6 @@ pub fn result<T>(block: *mut AsyncBlock, identity: *const c_void, out: *mut T) -
     )
 }
 
-/// The bytes of a value, for [`finished_with`].
-pub fn bytes<T: Copy>(value: T) -> Vec<u8> {
-    // SAFETY: a `Copy` value is plain data; padding bytes are never read.
-    unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }.to_vec()
-}
-
 type Work = extern "system" fn(*mut AsyncBlock) -> HRESULT;
 
 /// Runs `work` on the block's work port as an async call of its own; its

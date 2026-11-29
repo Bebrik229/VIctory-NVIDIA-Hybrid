@@ -186,7 +186,7 @@ extern "system" fn install_chunks_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = if is_ours(id) {
-        Ok(xasync::bytes(monitor()))
+        Ok((monitor() as usize).to_ne_bytes().to_vec())
     } else {
         Err(NO_PACKAGE)
     };
