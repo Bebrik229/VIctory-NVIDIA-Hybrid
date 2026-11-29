@@ -52,7 +52,8 @@ fn give_module(out: *mut *mut c_void, module: *mut c_void) -> i32 {
     }
     // SAFETY: checked non-null; the title passes room for a handle.
     unsafe { out.write(module) };
-    1
+    // A refused DLL is a null module, its error already set: not found.
+    i32::from(!module.is_null())
 }
 
 /// See [`GetModuleHandleW`]; title images and our console modules are not
@@ -814,6 +815,10 @@ mod tests {
         out = std::ptr::null_mut();
         assert_eq!(GetModuleHandleExA(0, c"fake_title.dll".as_ptr().cast(), &mut out), 1);
         assert_eq!(out as usize, base, "by name");
+        // A DLL the title is refused is not found, as by `GetModuleHandleW`.
+        out = base as *mut c_void;
+        assert_eq!(GetModuleHandleExW(0, w("wininet.dll").as_ptr(), &mut out), 0);
+        assert!(out.is_null());
         let past = (base + 0x2000) as *const u8;
         // Past the image: the host's answer (no module there).
         assert_eq!(GetModuleHandleExA(FROM_ADDRESS, past, &mut out), 0);
