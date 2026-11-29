@@ -6639,10 +6639,40 @@ mod tests {
             crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
         };
         heap.raw_at(index, &buffer, 64, 1024);
-        let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
-        assert_eq!(slot, beside, "copied as it was made");
+        // The same view made in place, in two other slots of the heap. Not
+        // the bytes of the slot beside it: a heap the card does not see may
+        // hold descriptors in another form, which the copy converts (#88: an
+        // NVIDIA driver on Windows, the first 16 bytes addresses). Where the
+        // two made in place differ, a descriptor tells where it is (WARP's
+        // are addresses of the slot's own storage), and bytes say nothing.
+        let direct = [heap.dynamic(1).unwrap(), heap.dynamic(1).unwrap()];
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 64 / 4,
+                    NumElements: 1024 / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        for at in direct {
+            // SAFETY: a slot of our heap and a live buffer covering the range.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(at)) };
+        }
+        let slot = bytes(heap.cpu(index));
+        let made = direct.map(|at| bytes(heap.cpu(at)));
+        let comparable = made[0] == made[1];
+        if comparable {
+            assert_eq!(slot, made[0], "copied as it was made");
+        }
         heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        if comparable {
+            assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        }
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
@@ -6722,7 +6752,16 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Off its elements or not is a matter of the view's offset in the copy
+        // it would be made on: the window around it, not `start`. Where the
+        // memory lands so that `start + 8` is on a 456-byte element of that
+        // window (a page in 57), the structured view is rightly made on the
+        // window (4 MiB wide, "left: 4194304, right: 2048"). A page on it is
+        // not: 4096 is no multiple of 456.
+        if crate::shadow::find(start + 8, 4 * 456).is_some_and(|w| w.offset(start + 8) % 456 == 0) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
