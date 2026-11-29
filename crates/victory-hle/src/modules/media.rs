@@ -43,6 +43,10 @@ const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> [u8; 16] {
 /// is not a local file.
 fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
     let text = String::from_utf16_lossy(url);
+    // Do not let the host reinterpret a whitespace-prefixed URL.
+    if text.trim_start() != text {
+        return Err(("ambiguous-path".into(), String::new()));
+    }
     let drive = |s: &str| {
         let b = s.as_bytes();
         b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
@@ -90,11 +94,12 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             None => (rest, false),
         };
         let whole = percent_decode(path);
+        let encoded_share = share(&percent_decode(path.trim_start_matches(['/', '\\'])));
         let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
         if !drive(&path) {
             // With no host named, a path that starts with two separators
             // names one: `file:////server/share` is `\\server\share`.
-            if !this_machine && share(&whole) {
+            if share(&whole) && (!this_machine || encoded_share) {
                 return Err((scheme, host_of(whole.trim_start_matches(['/', '\\']))));
             }
             // A local file without a drive: the host resolves it as is.
@@ -631,6 +636,13 @@ mod tests {
         );
         assert_eq!(host_path("file:////C:/Windows/a.wav"), r"C:\Windows\a.wav");
         assert_eq!(host_path("file:///movies/a.mp4"), r"\movies\a.mp4");
+    }
+
+    #[test]
+    fn ambiguous_network_urls_are_refused() {
+        for url in [" https://example.com/a", "file://localhost/%5C%5Cserver/share/a.mp4"] {
+            assert!(local(&wide(url)).is_err(), "{url}");
+        }
     }
 
     #[test]
