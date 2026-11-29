@@ -1953,7 +1953,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
-                || (speculative && !crate::residency::allow_staging_growth(false))
+                || (speculative && !crate::residency::allow_optional_buffer_growth(total))
             {
                 crate::residency::note_staging_deferred();
                 return None;

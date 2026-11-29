@@ -355,6 +355,14 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Only ranges that can be allocated now. Pieces awaiting retirement,
+    /// including failed placements, must not count as reusable VRAM.
+    fn reusable_bytes(&self) -> u64 {
+        self.blocks.iter().flatten()
+            .flat_map(|block| block.free.0.values())
+            .copied().sum()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -370,13 +378,10 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes of already allocated texture blocks available for immediate reuse.
+/// Do not subtract resting pieces from the estimated card usage.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).reusable_bytes()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -407,7 +412,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
         let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
+        if speculative && !crate::residency::allow_optional_buffer_growth(BLOCK) {
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
@@ -469,7 +474,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -567,7 +572,7 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
+
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -633,6 +638,23 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn reusable_room_excludes_resting_and_unattached_pieces() {
+        let mut pool = Pool::new(SPARE_KEPT);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+        assert_eq!(pool.reusable_bytes(), BLOCK / 4);
+        pool.give(a, 0);
+        assert_eq!(pool.reusable_bytes(), BLOCK / 4);
+        pool.reclaim(REST - 1, SPARE_KEPT, true);
+        assert_eq!(pool.reusable_bytes(), BLOCK / 4);
+        pool.reclaim(REST, SPARE_KEPT, true);
+        assert_eq!(pool.reusable_bytes(), 3 * BLOCK / 4);
+        pool.give(b, REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.reusable_bytes(), 0);
     }
 
     #[test]
