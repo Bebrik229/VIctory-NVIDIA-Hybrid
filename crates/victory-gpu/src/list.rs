@@ -211,10 +211,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put there ([`trim_idle`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -240,6 +240,48 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// How many of the first of `pushed_at` (oldest first) are older than
+/// `max_age` at `now`.
+#[cfg(any(windows, test))]
+fn stale(pushed_at: impl Iterator<Item = u64>, now: u64, max_age: u64) -> usize {
+    pushed_at.take_while(|&t| now.saturating_sub(t) > max_age).count()
+}
+
+/// Under memory pressure ([`crate::residency::pressured`]): the idle lists
+/// that have rested two seconds are let go, oldest first, but for a warm
+/// reserve of 16. Only reset lists whose submissions ran are in [`IDLE`];
+/// they go as any other host object does ([`crate::host::retire`]).
+#[cfg(windows)]
+pub(crate) fn trim_idle(now: u64) {
+    const WARM: usize = 16;
+    const REST_MS: u64 = 2_000;
+    let retired = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS).min(idle.0.len().saturating_sub(WARM));
+        let retired: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
+        retired
+    };
+    // Releasing D3D12 objects and returning scratch must not hold the pool lock.
+    for Idle(list, _, _) in retired {
+        crate::host::retire(list);
+    }
+}
+
+#[cfg(test)]
+mod idle_trim_tests {
+    /// Only the oldest run of entries past the age counts; a young entry
+    /// ends it, and a clock behind an entry's time never counts it.
+    #[test]
+    fn stale_counts_the_oldest_run_past_the_age() {
+        assert_eq!(super::stale([0, 500, 3_000, 100].into_iter(), 5_000, 2_000), 2);
+        assert_eq!(super::stale([4_000, 0].into_iter(), 5_000, 2_000), 0);
+        assert_eq!(super::stale([3_000].into_iter(), 5_000, 2_000), 0);
+        assert_eq!(super::stale([9_000].into_iter(), 5_000, 2_000), 0);
+        assert_eq!(super::stale(std::iter::empty(), 5_000, 2_000), 0);
+    }
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -255,13 +297,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -288,7 +330,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
@@ -317,7 +359,7 @@ pub(crate) fn recycle_landed(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         } else {
             drop(idle);

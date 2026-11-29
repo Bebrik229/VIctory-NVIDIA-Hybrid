@@ -447,6 +447,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether idle host lists are let go under memory pressure
+/// ([`crate::list::trim_idle`]; on by default, `VICTORY_IDLE_RECLAIM=0`: kept).
+fn idle_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IDLE_RECLAIM").is_none_or(|v| v != "0"))
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -472,6 +479,9 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
+        if idle_reclaim() {
+            crate::list::trim_idle(now);
+        }
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
