@@ -467,10 +467,43 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && starts_at_creation(p.scene_input, early_list(), || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// Whether the pipelines earlier runs drew with are started when the title
+/// creates them (`VICTORY_EARLY_LIST=1`, or `VICTORY_EARLY_ALL=1`), not at
+/// their first draw or dispatch. Off by default: with them ready during
+/// loading, a warm start drew the sky banded, without clouds or with clouds
+/// in blocks on nearly every run, and with the list left out it was clean
+/// with everything else warm, the library included (RTX 3050 Laptop and
+/// RTX 3050 Ti Laptop, cool_fox #59). It does not come down to one
+/// pipeline, so some pass runs before what it reads is written when its
+/// pipeline is there at once. The cost is some 20 s of slow frames while
+/// the library hands the pipelines out after the world loads. The list is
+/// still kept.
+fn early_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = early_list_asked(|v| std::env::var_os(v));
+        if !on {
+            tracing::info!("pipelines of earlier runs are made at their first use (VICTORY_EARLY_LIST=1: when the title creates them)");
+        }
+        on
+    })
+}
+
+/// Whether [`early`] starts a pipeline: a scene input always, one of the
+/// earlier runs' list (`listed`) only with the list on.
+fn starts_at_creation(scene_input: bool, list_on: bool, listed: impl FnOnce() -> bool) -> bool {
+    scene_input || (list_on && listed())
+}
+
+/// [`early_list`]'s reading of the environment `var` gives.
+fn early_list_asked(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["VICTORY_EARLY_LIST", "VICTORY_EARLY_ALL"].iter().any(|v| var(v).is_some_and(|v| v == "1"))
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -878,6 +911,30 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// The list of earlier runs' pipelines starts nothing unless asked.
+    #[test]
+    fn early_list_is_off_unless_asked() {
+        let with = |set: &'static [(&'static str, &'static str)]| {
+            early_list_asked(move |v| set.iter().find(|(name, _)| *name == v).map(|(_, value)| (*value).into()))
+        };
+        assert!(!with(&[]));
+        assert!(!with(&[("VICTORY_EARLY_LIST", "0")]));
+        assert!(!with(&[("VICTORY_EARLY_LIST", "")]));
+        assert!(with(&[("VICTORY_EARLY_LIST", "1")]));
+        assert!(with(&[("VICTORY_EARLY_ALL", "1")]));
+        assert!(with(&[("VICTORY_EARLY_LIST", "0"), ("VICTORY_EARLY_ALL", "1")]));
+    }
+
+    /// A listed pipeline is left for its first use unless the list is on;
+    /// a scene input is started at creation either way.
+    #[test]
+    fn listed_pipeline_starts_at_creation_only_with_the_list_on() {
+        assert!(!starts_at_creation(false, false, || true));
+        assert!(starts_at_creation(false, true, || true));
+        assert!(!starts_at_creation(false, true, || false));
+        assert!(starts_at_creation(true, false, || false));
     }
 
     #[test]
