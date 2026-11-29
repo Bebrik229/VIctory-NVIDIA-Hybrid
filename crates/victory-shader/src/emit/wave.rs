@@ -527,9 +527,11 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Left {
                 _ => one(Sym::Unknown),
             }
         };
-        // (a half an op_sel picks is not the low half the folds read)
+        // (a half `v_add_f16`'s op_sel picks is not the low half the folds read; on
+        // `v_permlanex16_b32` the same bits are its fetch-inactive and bound controls)
+        let high_half = f16_inline && v.opsel != 0;
         let modifiers =
-            v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some();
+            v.abs != 0 || v.neg != 0 || high_half || v.clamp || v.omod != 0 || v.sdwa.is_some();
         if name == "v_add_f64" {
             // Each lane adds its two pairs of dwords; a sum the simulation does not follow
             // leaves both dwords unknown.
