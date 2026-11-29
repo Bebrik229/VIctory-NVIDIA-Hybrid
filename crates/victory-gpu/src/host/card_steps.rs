@@ -95,6 +95,10 @@ pub(super) fn stage() -> u32 {
 /// place in a list. The whole submission was refused for it, and stood 40 to
 /// 60 ms until the flights had landed (run n19).
 fn placed_order() -> bool {
+    // Renderer port RT: this order is its part 1.
+    if crate::port_rt::on() {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_PLACED_ORDER") {
         return on;
@@ -479,7 +483,7 @@ struct RecordedStep {
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<RecordedStep>) {
+fn does_of(written: &[(usize, usize)], runs: &[&HostList], clone_fills: bool) -> (Vec<Does>, Vec<RecordedStep>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -496,7 +500,9 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<Re
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
                 Step::Fill(_, src, len, to) => {
-                    fill = to.clone();
+                    if clone_fills {
+                        fill = to.clone();
+                    }
                     Does::Fill {
                         src: *src,
                         len: *len,
@@ -548,15 +554,52 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, false);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
-        return None;
+    if plan(&does, stage(), true, &mut behind) == Err(BEHIND_PLACED)
+        && let Some((placed, reader)) = behind
+    {
+        let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].place.0);
+        let cut = place(placed)? + 1;
+        let apart = place(reader)? >= cut;
+        crate::port_rt::count(if apart { crate::port_rt::CUT } else { crate::port_rt::SAME_LIST });
+        if apart {
+            return Some(cut);
+        }
     }
-    let (placed, reader) = behind?;
-    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].place.0);
-    let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    // Also split after an earlier list's placed copy when a later list reads its destination
+    // (e.g. a fill exempted from `written` by `VICTORY_FILL_TITLE` that still reads `placed`),
+    // so the earlier list goes out immediately while the later list resolves on the card.
+    let mut placed: Vec<(usize, usize)> = Vec::new();
+    let mut cut_at: Option<usize> = None;
+    for (list_idx, list) in runs.iter().enumerate() {
+        let mut added = false;
+        for step in &list.deferred().copies {
+            if !placed.is_empty() {
+                let reads_placed = match step {
+                    &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&placed, src, src + len),
+                    Step::Placed(p) => p.from.is_some() && touches(&placed, p.src, p.src + p.len),
+                    _ => false,
+                };
+                if reads_placed
+                    && let Some(cut) = cut_at
+                    && list_idx >= cut
+                {
+                    return Some(cut);
+                }
+            }
+            if let Step::Placed(p) = step
+                && matches!(p.waits(&written), place::Waits::ForReaders)
+            {
+                join_ranges(&mut placed, [(p.dst, p.dst + p.len)]);
+                added = true;
+            }
+        }
+        if added && cut_at.is_none() && list_idx + 1 < runs.len() {
+            cut_at = Some(list_idx + 1);
+        }
+    }
+    None
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -760,8 +803,19 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, mut steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let (does, mut steps) = does_of(written, runs, true);
+        let by_order = placed_order();
+        let chosen = plan(&does, stage(), by_order, &mut None);
+        if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            match (&chosen, by_order) {
+                (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
+                (Ok(_), true) if plan(&does, stage(), false, &mut None) == Err(BEHIND_PLACED) => {
+                    crate::port_rt::count(crate::port_rt::BY_ORDER)
+                }
+                _ => {}
+            }
+        }
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }

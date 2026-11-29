@@ -308,6 +308,67 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
+/// (Fox T) Whether `this` is a title R9G9B9E5 texture (67) whose host copy is
+/// the 16-bit float RGBA stand-in ([`target_format`]).
+#[cfg(windows)]
+pub(crate) fn e5_stand_in(this: This) -> bool {
+    !this.is_null() && pc_format(resource(this).desc.format) == 67 && stands_in(this)
+}
+
+/// (Fox T, `VICTORY_E5_ALPHA_ONE=1`, default off) A shader view of an R9G9B9E5
+/// target's stand-in reads alpha as 1, as a read of the console's format does
+/// (it has no alpha; the stand-in keeps what the pixel shader exported there).
+pub(crate) fn e5_alpha_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_E5_ALPHA_ONE").is_some_and(|v| v == "1"))
+}
+
+/// (Fox T, diagnostics) `VICTORY_E5_METER=1`: draws into R9G9B9E5 stand-in
+/// targets per frame, by pipeline and target index; line 'R9G9B9E5 targets'.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn e5_meter() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_E5_METER").is_some_and(|v| v == "1"))
+}
+
+static E5_DRAWS: std::sync::Mutex<Option<std::collections::HashMap<(std::sync::Arc<str>, usize), u64>>> =
+    std::sync::Mutex::new(None);
+/// (`VICTORY_E5_ALPHA_ONE`) Views made with alpha read as 1, and of them
+/// with no description of the title's (left as they were).
+pub(crate) static E5_VIEWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A draw of `pipeline` into an R9G9B9E5 stand-in at target `index`.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn e5_draw(pipeline: &std::sync::Arc<str>, index: usize) {
+    let mut m = E5_DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+    *m.get_or_insert_with(Default::default).entry((pipeline.clone(), index)).or_insert(0) += 1;
+}
+
+/// For the frame lines.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn e5_line(frames: f64) {
+    let f = frames.max(1.0);
+    if e5_alpha_one() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [a, b] = [0, 1].map(|i| E5_VIEWS[i].swap(0, Relaxed));
+        tracing::info!("R9G9B9E5 stand-in views (VICTORY_E5_ALPHA_ONE=1): {a} made with alpha read as 1, {b} without a description left as they were (since the last line)");
+    }
+    if !e5_meter() {
+        return;
+    }
+    let m = E5_DRAWS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let total: u64 = m.values().sum();
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    let top: Vec<String> = v.iter().take(16).map(|((p, i), n)| format!("{p} (target {i}) {:.1}", *n as f64 / f)).collect();
+    tracing::info!(
+        "R9G9B9E5 targets (VICTORY_E5_METER, stand-in R16G16B16A16_FLOAT) per frame: {:.1} draws into them, {} pipelines; top: {}",
+        total as f64 / f,
+        v.len(),
+        top.join("; ")
+    );
+}
+
 /// Whether the host copy of the title texture `this` is in a stand-in
 /// format ([`target_format`]): its texels are not laid out as the title's.
 #[cfg(windows)]
@@ -1159,6 +1220,8 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    /// Immutable mip-zero UAV used by the ambient march pass, made only when bound.
+    march_uav: std::sync::OnceLock<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -2303,6 +2366,39 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    /// The march clamp has a fixed format and subresource. A recorded list can
+    /// be submitted repeatedly, so its slot is never rewritten for another copy.
+    pub(crate) fn march_uav(
+        &self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> windows::core::Result<&windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap> {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT};
+        if let Some(view) = self.march_uav.get() {
+            return Ok(view);
+        }
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        // SAFETY: the live texture has the clamp's RGBA16F format and allows UAVs.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            device.CreateUnorderedAccessView(&self.texture, None::<&ID3D12Resource>, Some(&desc),
+                heap.GetCPUDescriptorHandleForHeapStart());
+            heap
+        };
+        // Concurrent first recordings may each create a heap. Only the published one is bound.
+        Ok(self.march_uav.get_or_init(|| heap))
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -2317,6 +2413,7 @@ impl HostTexture {
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            march_uav: Default::default(),
             bytes,
             filled: false,
             tiled: None,
@@ -2342,6 +2439,7 @@ impl HostTexture {
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            march_uav: Default::default(),
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
@@ -2421,6 +2519,50 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, true).map(|made| made.0)
+}
+
+/// Snapshot of a `View::Shader` resource's host state in one lookup (`buffer` vs
+/// host `texture` vs deferred `waits`), avoiding repeated `resource()` and `made` locks.
+#[cfg(windows)]
+pub(crate) struct ShaderSrvState {
+    pub(crate) is_buffer: bool,
+    pub(crate) texture: Option<std::sync::Arc<HostTexture>>,
+    pub(crate) waits: bool,
+}
+
+#[cfg(windows)]
+pub(crate) fn shader_srv_state(this: This, for_draw: bool) -> ShaderSrvState {
+    if this.is_null() {
+        return ShaderSrvState {
+            is_buffer: false,
+            texture: None,
+            waits: false,
+        };
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return ShaderSrvState {
+            is_buffer: true,
+            texture: None,
+            waits: false,
+        };
+    }
+    let make = for_draw || !lazy();
+    if let Some((copy, _)) = hosted(this, make) {
+        return ShaderSrvState {
+            is_buffer: false,
+            texture: Some(copy),
+            waits: false,
+        };
+    }
+    let waits = !for_draw
+        && lazy()
+        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed);
+    ShaderSrvState {
+        is_buffer: false,
+        texture: None,
+        waits,
+    }
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -2597,6 +2739,7 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
 /// copy is made level by level and some level is held and has memory
 /// (`crate::tiles::Tiled::first_shown`).
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn first_shown(this: This) -> Option<u32> {
     host_tiled(this)?.tiled()?.first_shown()
 }
@@ -2972,20 +3115,25 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// The placed textures asked for with filler words set, as asked
-/// (address and description): for [`PLACED_TWINS`].
-#[cfg(windows)]
+/// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
+/// only: nothing outside `copystat` (itself diagnostics-only) consumes
+/// [`placed_filler_twins`], so a build without that feature carries
+/// neither this set nor its own mutex, nor the per-call tracking in
+/// [`texture_at`] that would otherwise take it on every placed-texture
+/// lookup, hit or not.
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
-/// filler was left out of the key ([`texture_at`]).
-#[cfg(windows)]
+/// filler was left out of the key ([`texture_at`]). Diagnostics builds
+/// only; see [`PLACED_RAW`].
+#[cfg(all(windows, feature = "diagnostics"))]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`].
-#[cfg(windows)]
-#[allow(dead_code)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3083,6 +3231,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
     static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Only the diagnostics-only filler-twins tracking below reads `raw`;
+    // the functional cache key is `key` alone.
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
     if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
@@ -3092,7 +3243,11 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`). Diagnostics builds only: without
+    // that feature this whole block -- its mutex, its set, and its O(seen
+    // so far at this address) scan on every new raw description -- does
+    // not exist, not just "does nothing"; see `PLACED_RAW`.
+    #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
@@ -4716,3 +4871,6 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
+
+#[cfg(all(test, windows))]
+mod march_view_tests;

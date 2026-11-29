@@ -22,9 +22,13 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod copy_ahead;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(windows)]
+mod copystep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -50,6 +54,8 @@ mod port;
 mod port_cbv;
 #[cfg(windows)]
 mod port_journal;
+#[cfg(windows)]
+mod port_rt;
 mod land;
 pub mod list;
 pub mod object;
@@ -63,6 +69,8 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+#[cfg(windows)]
+mod reaper;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -99,6 +107,15 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+
+/// The F1 settings menu is shown (`host/menu.rs`): meanwhile the title gets no
+/// keyboard, stand-in pad or mouse look (read by the HLE input module).
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keys `VICTORY_KEYS` holds down now, as virtual-key codes: set by the
+/// HLE input module when it reads that script, so the settings menu sees
+/// scripted keys too (its own thread only sees the real keyboard).
+pub static SCRIPTED_KEYS: std::sync::OnceLock<fn() -> Vec<u8>> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
 pub use host::on_failure;

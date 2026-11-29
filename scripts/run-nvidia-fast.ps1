@@ -23,11 +23,16 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $LocalRepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ExePath = $null
 if (-not $RepoRoot) {
+    $standaloneExe = Join-Path $LocalRepoRoot 'victory.exe'
     $localExe = Join-Path $LocalRepoRoot 'target\release\victory.exe'
     $fallbackRepo = 'D:\gta6-re\vicky-cgbj'
     $fallbackExe = Join-Path $fallbackRepo 'target\release\victory.exe'
-    if (Test-Path $localExe) {
+    if (Test-Path $standaloneExe) {
+        $RepoRoot = $LocalRepoRoot
+        $ExePath = $standaloneExe
+    } elseif (Test-Path $localExe) {
         $RepoRoot = $LocalRepoRoot
     } elseif (Test-Path $fallbackExe) {
         $RepoRoot = $fallbackRepo
@@ -39,7 +44,9 @@ if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path $RepoRoot).Path
 }
 
-$ExePath = Join-Path $RepoRoot 'target\release\victory.exe'
+if (-not $ExePath) {
+    $ExePath = Join-Path $RepoRoot 'target\release\victory.exe'
+}
 $HashesFile = Join-Path $LocalRepoRoot 'scripts\rt_off_hashes.txt'
 if (-not (Test-Path $HashesFile)) {
     $HashesFile = Join-Path $RepoRoot 'scripts\rt_off_hashes.txt'
@@ -48,15 +55,28 @@ if (-not (Test-Path $HashesFile)) {
 if (-not (Test-Path $ExePath)) {
     throw "Missing victory.exe at $ExePath. Build first with: cargo build --release -j 1 -p victory"
 }
-$AgilityDir = Join-Path (Split-Path $ExePath) 'd3d12sdk'
+$AgilityDir = Join-Path (Split-Path $ExePath) 'D3D12'
 $AgilityCore = Join-Path $AgilityDir 'D3D12Core.dll'
+if (-not (Test-Path $AgilityCore)) {
+    $LegacyAgilityDir = Join-Path (Split-Path $ExePath) 'd3d12sdk'
+    $LegacyAgilityCore = Join-Path $LegacyAgilityDir 'D3D12Core.dll'
+    if (Test-Path $LegacyAgilityCore) {
+        New-Item -ItemType Directory -Path $AgilityDir -Force | Out-Null
+        Copy-Item -Path $LegacyAgilityCore -Destination $AgilityCore -Force
+        $LegacyLayers = Join-Path $LegacyAgilityDir 'd3d12SDKLayers.dll'
+        if (Test-Path $LegacyLayers) {
+            Copy-Item -Path $LegacyLayers -Destination (Join-Path $AgilityDir 'd3d12SDKLayers.dll') -Force
+        }
+        Write-Host "[run-nvidia-fast] Copied Agility SDK from legacy d3d12sdk\ -> D3D12\" -ForegroundColor Yellow
+    }
+}
 if (-not (Test-Path $AgilityCore)) {
     $AgilityScript = Join-Path $LocalRepoRoot 'scripts\get-agility-sdk.ps1'
     if (-not (Test-Path $AgilityScript)) {
         $AgilityScript = Join-Path $RepoRoot 'scripts\get-agility-sdk.ps1'
     }
     if (Test-Path $AgilityScript) {
-        Write-Host "[run-nvidia-fast] Missing d3d12sdk\D3D12Core.dll (would fail with 0x887E0003). Auto-fetching Agility SDK 1.619.6..." -ForegroundColor Yellow
+        Write-Host "[run-nvidia-fast] Missing D3D12\D3D12Core.dll (would fail with 0x887E0003). Auto-fetching Agility SDK 1.619.6..." -ForegroundColor Yellow
         & $AgilityScript -OutDir $AgilityDir
     }
     if (-not (Test-Path $AgilityCore)) {
@@ -137,8 +157,9 @@ if (-not $env:VICTORY_DATA_DIR -and (Test-Path 'D:\victory-data\data')) {
 }
 
 $env:VICTORY_OUTPUT = $Output
-$env:VICTORY_FRAME_INTERVAL_MS = '16.667'
+$env:VICTORY_FRAME_INTERVAL_MS = if ($env:VICTORY_FRAME_INTERVAL_MS) { $env:VICTORY_FRAME_INTERVAL_MS } else { '0' } # 0 = uncapped FPS (set 16.667 for 60 Hz, off for title 30 Hz)
 $env:VICTORY_PANEL = if ($env:VICTORY_PANEL) { $env:VICTORY_PANEL } else { '0' }
+$env:VICTORY_PC_CONTROLS = if ($env:VICTORY_PC_CONTROLS) { $env:VICTORY_PC_CONTROLS } else { '1' }
 $env:VICTORY_MOUSE_LOOK = if ($env:VICTORY_MOUSE_LOOK) { $env:VICTORY_MOUSE_LOOK } else { '1' }
 $env:VICTORY_MOUSE_SENS = if ($env:VICTORY_MOUSE_SENS) { $env:VICTORY_MOUSE_SENS } else { '1.0' }
 $env:VICTORY_MOUSE_INVERT_Y = if ($env:VICTORY_MOUSE_INVERT_Y) { $env:VICTORY_MOUSE_INVERT_Y } else { '0' }
@@ -162,8 +183,59 @@ $env:VICTORY_SKIP_PIPELINES = ($hashes -join ',')
 $env:VICTORY_PIPELINE_WAIT_MS = '25'
 $env:VICTORY_PIPELINE_WORKERS = '4'
 $env:VICTORY_PLACED_ORDER = '1'
-$env:VICTORY_NATIVE_BARRIERS = '1'
+$env:VICTORY_NATIVE_BARRIERS = if ($env:VICTORY_NATIVE_BARRIERS) { $env:VICTORY_NATIVE_BARRIERS } else { 'targeted' }
 Remove-Item Env:VICTORY_BARRIER_TEST -ErrorAction SilentlyContinue
+
+$env:VICTORY_PORT_RT = if ($env:VICTORY_PORT_RT) { $env:VICTORY_PORT_RT } else { '1' }
+$env:VICTORY_REAPER = if ($env:VICTORY_REAPER) { $env:VICTORY_REAPER } else { '1' }
+$env:VICTORY_COPY_AHEAD = if ($env:VICTORY_COPY_AHEAD) { $env:VICTORY_COPY_AHEAD } else { '0' }
+$env:VICTORY_PRELUDE_POOL = if ($env:VICTORY_PRELUDE_POOL) { $env:VICTORY_PRELUDE_POOL } else { '1' }
+$env:VICTORY_SECTION_MB = if ($env:VICTORY_SECTION_MB) { $env:VICTORY_SECTION_MB } else { '2' }
+$env:VICTORY_THIN_THREADS = if ($env:VICTORY_THIN_THREADS) { $env:VICTORY_THIN_THREADS } else { '8' }
+$env:VICTORY_RT_SKIP_DEAD = if ($env:VICTORY_RT_SKIP_DEAD) { $env:VICTORY_RT_SKIP_DEAD } else { '1' }
+$env:VICTORY_BVH_NO_HIT = if ($env:VICTORY_BVH_NO_HIT) { $env:VICTORY_BVH_NO_HIT } else { '1' }
+$env:VICTORY_PROBE_RAYS = if ($env:VICTORY_PROBE_RAYS) { $env:VICTORY_PROBE_RAYS } else { '1' }
+$env:VICTORY_SAMPLERS_MADE = if ($env:VICTORY_SAMPLERS_MADE) { $env:VICTORY_SAMPLERS_MADE } else { '1' }
+$env:VICTORY_MOTION_BLUR_OFF = if ($env:VICTORY_MOTION_BLUR_OFF) { $env:VICTORY_MOTION_BLUR_OFF } else { '1' }
+$env:VICTORY_TABLE_MEMO = if ($env:VICTORY_TABLE_MEMO) { $env:VICTORY_TABLE_MEMO } else { '1' }
+$env:VICTORY_TABLE_MEMO_SLOTS = if ($env:VICTORY_TABLE_MEMO_SLOTS) { $env:VICTORY_TABLE_MEMO_SLOTS } else { '1' }
+$env:VICTORY_TABLE_NAMED_ONLY = if ($env:VICTORY_TABLE_NAMED_ONLY) { $env:VICTORY_TABLE_NAMED_ONLY } else { '1' }
+$env:VICTORY_LIST_HOLD = if ($env:VICTORY_LIST_HOLD) { $env:VICTORY_LIST_HOLD } else { '1' }
+$env:VICTORY_QUEUE_MARKS = if ($env:VICTORY_QUEUE_MARKS) { $env:VICTORY_QUEUE_MARKS } else { '1' }
+$env:VICTORY_LIST_ALIAS_EXACT = if ($env:VICTORY_LIST_ALIAS_EXACT) { $env:VICTORY_LIST_ALIAS_EXACT } else { '1' }
+$env:VICTORY_BIND_FILTER = if ($env:VICTORY_BIND_FILTER) { $env:VICTORY_BIND_FILTER } else { '1' }
+$env:VICTORY_BIND_SAME = if ($env:VICTORY_BIND_SAME) { $env:VICTORY_BIND_SAME } else { '0' }
+$env:VICTORY_HEAP_SYNC = if ($env:VICTORY_HEAP_SYNC) { $env:VICTORY_HEAP_SYNC } else { '1' }
+$env:VICTORY_TEXTURE_STAGE_MS = if ($env:VICTORY_TEXTURE_STAGE_MS) { $env:VICTORY_TEXTURE_STAGE_MS } else { '1' }
+$env:VICTORY_TEXTURE_CATCHUP = if ($env:VICTORY_TEXTURE_CATCHUP) { $env:VICTORY_TEXTURE_CATCHUP } else { '0' }
+$env:VICTORY_HEAP_RECHECK = if ($env:VICTORY_HEAP_RECHECK) { $env:VICTORY_HEAP_RECHECK } else { '0' }
+$env:VICTORY_CLEAN_STAMP = if ($env:VICTORY_CLEAN_STAMP) { $env:VICTORY_CLEAN_STAMP } else { '0' }
+$env:VICTORY_SKIP_UNUSED_STAMPS = if ($env:VICTORY_SKIP_UNUSED_STAMPS) { $env:VICTORY_SKIP_UNUSED_STAMPS } else { '1' }
+$env:VICTORY_ASK_SPREAD = if ($env:VICTORY_ASK_SPREAD) { $env:VICTORY_ASK_SPREAD } else { '0' }
+$env:VICTORY_GUARD_REST = if ($env:VICTORY_GUARD_REST) { $env:VICTORY_GUARD_REST } else { '1' }
+$env:VICTORY_E5_ALPHA_ONE = if ($env:VICTORY_E5_ALPHA_ONE) { $env:VICTORY_E5_ALPHA_ONE } else { '1' }
+$env:VICTORY_BAKE_DELTA = if ($env:VICTORY_BAKE_DELTA) { $env:VICTORY_BAKE_DELTA } else { '1' }
+$env:VICTORY_PREPARE_WIDE = if ($env:VICTORY_PREPARE_WIDE) { $env:VICTORY_PREPARE_WIDE } else { '1' }
+$env:VICTORY_UNDER_FUSED = if ($env:VICTORY_UNDER_FUSED) { $env:VICTORY_UNDER_FUSED } else { '1' }
+$env:VICTORY_REFRESH_ONCE = if ($env:VICTORY_REFRESH_ONCE) { $env:VICTORY_REFRESH_ONCE } else { '1' }
+$env:VICTORY_NARROW_WRITES = if ($env:VICTORY_NARROW_WRITES) { $env:VICTORY_NARROW_WRITES } else { '1' }
+$env:VICTORY_FILL_FROM_PLACED = if ($env:VICTORY_FILL_FROM_PLACED) { $env:VICTORY_FILL_FROM_PLACED } else { '1' }
+$env:VICTORY_ASK_KEPT_EARLY = if ($env:VICTORY_ASK_KEPT_EARLY) { $env:VICTORY_ASK_KEPT_EARLY } else { '1' }
+$env:VICTORY_ASK_ONCE_GUARDS = if ($env:VICTORY_ASK_ONCE_GUARDS) { $env:VICTORY_ASK_ONCE_GUARDS } else { '1' }
+$env:VICTORY_CARD_LISTS = if ($env:VICTORY_CARD_LISTS) { $env:VICTORY_CARD_LISTS } else { '1' }
+$env:VICTORY_WIDE_MERGE = if ($env:VICTORY_WIDE_MERGE) { $env:VICTORY_WIDE_MERGE } else { '1' }
+$env:VICTORY_ASK_FIRST = if ($env:VICTORY_ASK_FIRST) { $env:VICTORY_ASK_FIRST } else { '1' }
+$env:VICTORY_PARALLEL_PRELUDES = if ($env:VICTORY_PARALLEL_PRELUDES) { $env:VICTORY_PARALLEL_PRELUDES } else { '1' }
+$env:VICTORY_REAPER_THREADS = if ($env:VICTORY_REAPER_THREADS) { $env:VICTORY_REAPER_THREADS } else { '4' }
+$env:VICTORY_WIDE_THREADS = if ($env:VICTORY_WIDE_THREADS) { $env:VICTORY_WIDE_THREADS } else { '8' }
+$env:VICTORY_VIEW_THREADS = if ($env:VICTORY_VIEW_THREADS) { $env:VICTORY_VIEW_THREADS } else { '8' }
+$env:VICTORY_WAIT_SPIN = if ($env:VICTORY_WAIT_SPIN) { $env:VICTORY_WAIT_SPIN } else { '100' }
+$env:VICTORY_FILL_TITLE = if ($env:VICTORY_FILL_TITLE) { $env:VICTORY_FILL_TITLE } else { '0' }
+$env:VICTORY_PIPELINE_BOOK = if ($env:VICTORY_PIPELINE_BOOK) { $env:VICTORY_PIPELINE_BOOK } else { '1' }
+$env:VICTORY_HEAP_ROUND = if ($env:VICTORY_HEAP_ROUND) { $env:VICTORY_HEAP_ROUND } else { '0' }
+$env:VICTORY_HEAP_RESCAN_FRAMES = if ($env:VICTORY_HEAP_RESCAN_FRAMES) { $env:VICTORY_HEAP_RESCAN_FRAMES } else { '0' }
+$env:VICTORY_LATE_WAIT_LISTS = if ($env:VICTORY_LATE_WAIT_LISTS) { $env:VICTORY_LATE_WAIT_LISTS } else { '1024' }
+$env:VICTORY_BAKE_TEXTURES_MS = if ($env:VICTORY_BAKE_TEXTURES_MS) { $env:VICTORY_BAKE_TEXTURES_MS } else { '10000' }
 
 $env:VICTORY_LEVELS_ON_DEMAND = '0'
 $env:VICTORY_CARD_BUFFERS_MIN_KB = '64'
@@ -171,7 +243,7 @@ $env:VICTORY_CARD_BUFFERS_MIN_MB = '1'
 $env:VICTORY_CARD_BUFFERS_MB = '1536'
 $env:VICTORY_COMPOSE = '1'
 $env:VICTORY_WAIT_RESIDENT = '0'
-$env:VICTORY_PORT_CONSTANTS = '1'
+$env:VICTORY_PORT_CONSTANTS = if ($env:VICTORY_PORT_CONSTANTS) { $env:VICTORY_PORT_CONSTANTS } else { '0' } # RTX 5070 A/B: PORT_CONSTANTS=1 drops 18.1 -> 8.8 fps
 $env:VICTORY_PORT_CBV = '0' # NVIDIA 1M view-heap cap forces raw_twins=false; PORT_CBV=1 nulls non-256B CBVs -> B&W
 $env:VICTORY_PORT_GUARD = '1'
 $env:VICTORY_PORT_GUARD_PLAN = '1'
@@ -185,10 +257,11 @@ $env:VICTORY_RELAY_COPY = '1'
 $env:VICTORY_INDIRECT_BATCH = '2'
 $env:VICTORY_MAP_THREADS = '1'
 $env:VICTORY_TITLE_PRIORITIES = '0'
-$env:VICTORY_CARD_AWAKE = '1'
-$env:VICTORY_SHOW_AFTER = '1'
+$env:VICTORY_CARD_AWAKE = if ($env:VICTORY_CARD_AWAKE) { $env:VICTORY_CARD_AWAKE } else { '0' }
+$env:VICTORY_SHOW_AFTER = if ($env:VICTORY_SHOW_AFTER) { $env:VICTORY_SHOW_AFTER } else { '1' }
 $env:VICTORY_THIN = '1'
-$env:VICTORY_JOIN_PARTS = '8'
+$env:VICTORY_JOIN_PARTS = if ($env:VICTORY_JOIN_PARTS) { $env:VICTORY_JOIN_PARTS } else { '16' }
+$env:VICTORY_JOIN_LISTS = if ($env:VICTORY_JOIN_LISTS) { $env:VICTORY_JOIN_LISTS } else { '64' }
 $env:VICTORY_UPLOAD_AHEAD = '1'
 $env:VICTORY_RECYCLE_LANDED_EARLY = '1'
 $env:VICTORY_READBACK_POOL = '1'
@@ -201,9 +274,47 @@ if ($Quality) {
 } else {
     $env:VICTORY_RELAY = '2'
     $env:VICTORY_CARD_STEPS = '2'
-    $env:VICTORY_TEXTURE_NO_WAIT = '0'
-    $mode = 'Fast (RELAY=2, CARD_STEPS=2, TEXTURE_NO_WAIT=0)'
+    $env:VICTORY_TEXTURE_NO_WAIT = '1'
+    $mode = 'Fast (RELAY=2, CARD_STEPS=2, TEXTURE_NO_WAIT=1)'
 }
+
+# The F1 menu's settings, saved in game: applied over the defaults above at every start
+# (an empty value removes the variable). VICTORY_MENU_CONSOLE is -Console.
+$SettingsFile = if ($env:VICTORY_MENU_FILE) { $env:VICTORY_MENU_FILE } else { Join-Path $env:LOCALAPPDATA 'victory\victory-hybrid-settings.txt' }
+if (Test-Path $SettingsFile) {
+    $applied = @()
+    foreach ($line in Get-Content $SettingsFile) {
+        if ($line -notmatch '^\s*(VICTORY_[A-Z0-9_]+)\s*=\s*(.*?)\s*$') { continue }
+        $k = $Matches[1]
+        $v = $Matches[2]
+        if ($k -eq 'VICTORY_MENU_CONSOLE') {
+            if ($v -in @('series-s', 'series-x')) { $Console = $v }
+        } elseif ($v) {
+            Set-Item "Env:$k" $v
+        } else {
+            Remove-Item "Env:$k" -ErrorAction SilentlyContinue
+        }
+        $applied += "$k=$v"
+    }
+    if ($applied.Count -gt 0) {
+        Write-Host "[run-nvidia-fast] F1 menu settings from ${SettingsFile}: $($applied -join ' ')"
+    }
+}
+# What the F1 menu shows and saves to, and how it starts this launcher again.
+$env:VICTORY_MENU_CONSOLE = $Console
+$env:VICTORY_MENU_FILE = $SettingsFile
+$env:VICTORY_MENU_PLAY = $PSCommandPath
+$menuArgs = @('-Console', $Console, '-Output', $Output, '-Scale', ([string]$Scale).Replace(',', '.'))
+foreach ($name in @('TitleExe', 'RepoRoot', 'CacheDir')) {
+    if ($PSBoundParameters.ContainsKey($name)) {
+        $value = (Get-Variable -Name $name -ValueOnly) -replace "'", "''"
+        $menuArgs += @("-$name", "'$value'")
+    }
+}
+if ($Quality) { $menuArgs += '-Quality' }
+if ($Hair) { $menuArgs += '-Hair' }
+if ($SmoothMotion) { $menuArgs += '-SmoothMotion' }
+$env:VICTORY_MENU_ARGS = $menuArgs -join ' '
 
 $LaunchExe = $ExePath
 if ($SmoothMotion) {
@@ -214,7 +325,7 @@ if ($SmoothMotion) {
     $LaunchExe = $smPath
 }
 
-Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $($env:VICTORY_OUTPUT) | Scale: $($env:VICTORY_RENDER_SCALE) | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 1,6,7 (PORT_CBV=0) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | Cache: $CacheDir | Log: $LogPath"
+Write-Host "[run-nvidia-fast] Mode: $mode | Console: $Console | Output: $($env:VICTORY_OUTPUT) | Scale: $($env:VICTORY_RENDER_SCALE) | NativeBarriers: $($env:VICTORY_NATIVE_BARRIERS) | Ports: 6,7,RT (PORT_CONSTANTS=$($env:VICTORY_PORT_CONSTANTS), PORT_CBV=0, SECTION_MB=$($env:VICTORY_SECTION_MB)) | SmoothMotion: $($SmoothMotion.IsPresent) | SkipPipelines: $($hashes.Count) | Mouse: F2/MMB lock, Esc unlock, F7/F8 sens ($($env:VICTORY_MOUSE_SENS)) | F1 settings: $SettingsFile | Cache: $CacheDir | Log: $LogPath"
 
 $argList = @('run')
 if (-not $DryRun) { $argList += '--execute' }

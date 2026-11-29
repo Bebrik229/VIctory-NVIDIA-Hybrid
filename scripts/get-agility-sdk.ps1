@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
     Downloads Microsoft DirectX 12 Agility SDK 1.619.6 (D3D12Core.dll, d3d12SDKLayers.dll)
-    into d3d12sdk\ beside victory.exe to match apps\victory\src\main.rs (D3D12SDKVersion = 619).
+    into D3D12\ beside victory.exe to match apps\victory\src\main.rs (D3D12SDKVersion = 619).
 .DESCRIPTION
-    victory.exe exports D3D12SDKVersion = 619 and D3D12SDKPath = ".\d3d12sdk\".
+    victory.exe exports D3D12SDKVersion = 619 and D3D12SDKPath = ".\D3D12\".
     Without D3D12Core.dll inside that folder, Direct3D 12 rejects startup with
     D3D12_ERROR_INVALID_REDIST (0x887E0003). This script fetches the official NuGet
     Microsoft.Direct3D.D3D12 1.619.6 package using a temporary folder inside the
@@ -17,6 +17,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Version = '1.619.6'
+$Expected = [ordered]@{
+    'D3D12Core.dll'      = '37fa14281a58cc834076971873006feb8a8d25cddc908d1a345bda1b149ffc7d'
+    'd3d12SDKLayers.dll' = '7ab48d56d1c18708ebcf16c7c9259b2d783e2b935b85add4a244573b9f03cab4'
+}
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 $Destinations = @()
@@ -26,7 +30,7 @@ if ($OutDir) {
     foreach ($b in $Build) {
         $binDir = Join-Path $RepoRoot "target\$b"
         if (Test-Path $binDir) {
-            $Destinations += (Join-Path $binDir 'd3d12sdk')
+            $Destinations += (Join-Path $binDir 'D3D12')
         }
     }
     if ($Destinations.Count -eq 0) {
@@ -54,6 +58,12 @@ try {
     $DebugSrc = Join-Path $BinSrc 'd3d12SDKLayers.dll'
     if (-not (Test-Path $CoreSrc)) {
         throw "Missing D3D12Core.dll inside unpacked NuGet package at $BinSrc"
+    }
+    foreach ($name in $Expected.Keys) {
+        $file = Join-Path $BinSrc $name
+        if ((Test-Path $file) -and (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower() -ne $Expected[$name]) {
+            throw "$name from NuGet $Version does not match its SHA-256 $($Expected[$name])"
+        }
     }
 
     foreach ($dest in $Destinations) {
