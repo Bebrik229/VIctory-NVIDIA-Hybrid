@@ -840,7 +840,10 @@ mod tests {
 
     #[test]
     fn title_images_report_their_original_path() {
-        let base = 0x7000_0000_0000;
+        // Fake bases in these tests sit above every address a process allocates at,
+        // so a lookup by address (`runtime::image_containing`) never reads the
+        // headers they lack.
+        let base = 0x7fff_fffc_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
         let module = base as *mut c_void;
         let mut buf = [0xFFFFu16; 32];
@@ -953,10 +956,10 @@ mod tests {
 
     #[test]
     fn title_dlls_and_pseudo_modules_are_found_by_name() {
-        let base = 0x7100_0000_0000usize;
+        let base = 0x7fff_fffd_0000usize;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\Mapped.dll"));
         runtime::set_title_dll_loader(Box::new(|file| match file {
-            "late.dll" => Ok(Some(0x7200_0000_0000)),
+            "late.dll" => Ok(Some(0x7fff_fffe_0000)),
             "broken.dll" => Err("bad image".into()),
             _ => Ok(None),
         }));
@@ -970,12 +973,12 @@ mod tests {
         assert!(GetModuleHandleW(w("late.dll").as_ptr()).is_null());
         assert_eq!(
             LoadLibraryA(c"late".as_ptr().cast()) as usize,
-            0x7200_0000_0000
+            0x7fff_fffe_0000
         );
         assert!(LoadLibraryA(c"broken.dll".as_ptr().cast()).is_null());
         // As data it runs no code, so the host loads it (and finds nothing).
         let data = LoadLibraryExW(w("late.dll").as_ptr(), std::ptr::null_mut(), 0x2);
-        assert_ne!(data as usize, 0x7200_0000_0000);
+        assert_ne!(data as usize, 0x7fff_fffe_0000);
 
         let runtime = LoadLibraryA(c"xgameruntime.dll".as_ptr().cast());
         assert!(!runtime.is_null());
@@ -985,7 +988,7 @@ mod tests {
     /// No buffer: nothing written, the error says it was too small.
     #[test]
     fn a_title_image_name_into_no_buffer() {
-        let base = 0x7300_0000_0000;
+        let base = 0x7fff_ffff_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
         let module = base as *mut c_void;
         assert_eq!(GetModuleFileNameW(module, std::ptr::null_mut(), 0), 0);
