@@ -3210,11 +3210,8 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
-        }
-        if !is_bake && !(first && early_ms > 0) {
+        // Do not consume the early pass on a draw that cannot upload textures.
+        if !is_bake && (early_ms == 0 || FRAME.load(Ordering::Relaxed) == frame) {
             return;
         }
         let Some(heap) = self
@@ -3229,6 +3226,13 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        if first {
+            BAKED_MS.store(0, Ordering::Relaxed);
+        }
+        if !is_bake && !(first && early_ms > 0) {
+            return;
+        }
         if is_bake {
             let began = std::time::Instant::now();
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -5328,16 +5332,22 @@ impl State {
             }
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
+            let Some(from) = v.address.checked_add(u64::from(first) * stride) else {
+                return false;
+            };
+            let end = (u64::from(first) + u64::from(count)).checked_mul(stride);
+            let Some(output_bytes) = (rects * 6).checked_mul(stride).and_then(|n| u32::try_from(n).ok()) else {
+                return false;
+            };
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || end.is_none_or(|end| end > u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((gpu, to)) = list.scratch(u64::from(output_bytes)) else {
                 return false;
             };
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
@@ -5362,7 +5372,7 @@ impl State {
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: output_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
