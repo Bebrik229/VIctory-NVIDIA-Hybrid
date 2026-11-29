@@ -225,11 +225,10 @@ mod hdr {
     /// is SDR and the info is written.
     #[test]
     fn hdr_info_is_written_for_sdr() {
-        assert_layout!(HdrModeInfo, 12, {
-            min_tone_map_luminance: 0,
-            max_tone_map_luminance: 4,
-            max_full_frame_tone_map_luminance: 8,
-        });
+        assert_eq!(std::mem::size_of::<HdrModeInfo>(), 12);
+        assert_eq!(std::mem::offset_of!(HdrModeInfo, min_tone_map_luminance), 0);
+        assert_eq!(std::mem::offset_of!(HdrModeInfo, max_tone_map_luminance), 4);
+        assert_eq!(std::mem::offset_of!(HdrModeInfo, max_full_frame_tone_map_luminance), 8);
         let mut info = HdrModeInfo {
             min_tone_map_luminance: f32::NAN,
             max_tone_map_luminance: f32::NAN,
