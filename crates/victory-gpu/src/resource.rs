@@ -3961,7 +3961,6 @@ mod tests {
             eprintln!("skipped: no fully typed format casting");
             return;
         }
-        eprintln!("D3D12 adapter vendor: {:x?}", host.adapter_vendor_id());
         const SOURCE: &str = r#"
 #define RS "DescriptorTable(SRV(t0, numDescriptors=3)), UAV(u0)"
 Texture2D<float4> as_srgb : register(t0);
