@@ -12490,7 +12490,10 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
+                let x = self.load_subword(byte, bits, signed, |l, at| match raw {
+                    Some(_) => l.raw_dwords(h, at, 1)[0],
+                    None => l.cbuffer_dword(h, at),
+                });
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
