@@ -88,7 +88,7 @@ impl Task {
 
 struct Port {
     mode: Mode,
-    tasks: Mutex<VecDeque<Task>>,
+    tasks: Mutex<VecDeque<(u64, Task)>>,
     ready: Condvar,
 }
 
@@ -116,12 +116,12 @@ impl Port {
         port
     }
 
-    fn submit(&self, task: Task) {
+    fn submit(&self, owner: u64, task: Task) {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => POOL.submit(task),
             Mode::Manual | Mode::Serialized => {
-                lock(&self.tasks).push_back(task);
+                lock(&self.tasks).push_back((owner, task));
                 self.ready.notify_one();
             }
         }
@@ -130,7 +130,7 @@ impl Port {
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
     /// (checked whenever the port is woken) says no task will come.
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<Task> {
-        let waiting = |t: &mut VecDeque<Task>| t.is_empty() && !ended();
+        let waiting = |t: &mut VecDeque<(u64, Task)>| t.is_empty() && !ended();
         let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
@@ -143,7 +143,7 @@ impl Port {
                 .unwrap_or_else(|e| e.into_inner())
                 .0
         };
-        tasks.pop_front()
+        tasks.pop_front().map(|(_, task)| task)
     }
 }
 
@@ -193,6 +193,7 @@ impl Pool {
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
+    id: u64,
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
@@ -203,7 +204,9 @@ pub struct Queue {
 
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
+        static NEXT_QUEUE: AtomicU64 = AtomicU64::new(1);
         Arc::new(Queue {
+            id: NEXT_QUEUE.fetch_add(1, Ordering::Relaxed),
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
@@ -246,7 +249,7 @@ impl Queue {
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+        self.ports[port as usize].submit(self.id, task);
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -401,7 +404,19 @@ pub fn XTaskQueueTerminate(
     };
     queue.terminated.store(true, Ordering::Release);
     for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+        let mut pending = Vec::new();
+        {
+            let mut tasks = lock(&port.tasks);
+            let mut keep = VecDeque::with_capacity(tasks.len());
+            for (owner, task) in tasks.drain(..) {
+                if owner == queue.id {
+                    pending.push(task);
+                } else {
+                    keep.push_back((owner, task));
+                }
+            }
+            *tasks = keep;
+        }
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
@@ -1660,5 +1675,41 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(*lock(&EVENTS), ["canceled", "terminated"]);
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn terminating_a_composite_queue_leaves_other_queues_tasks_queued() {
+        extern "system" fn record(context: *mut c_void, canceled: bool) {
+            // SAFETY: `context` points to an `AtomicU32` living on the test stack.
+            let slot = unsafe { &*context.cast::<AtomicU32>() };
+            slot.store(if canceled { 2 } else { 1 }, Ordering::SeqCst);
+        }
+        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueCreate(0, 0, &mut a), S_OK);
+        let (mut work, mut completion) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(XTaskQueueGetPort(a, WORK, &mut work), S_OK);
+        assert_eq!(XTaskQueueGetPort(a, COMPLETION, &mut completion), S_OK);
+        assert_eq!(XTaskQueueCreateComposite(work, completion, &mut b), S_OK);
+
+        let a_state = AtomicU32::new(0);
+        let b_state = AtomicU32::new(0);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(a, WORK, 0, (&raw const a_state).cast_mut().cast(), Some(record)),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(b, WORK, 0, (&raw const b_state).cast_mut().cast(), Some(record)),
+            S_OK
+        );
+
+        assert_eq!(XTaskQueueTerminate(b, false, std::ptr::null_mut(), None), S_OK);
+        assert_eq!(b_state.load(Ordering::SeqCst), 2, "b's task should be canceled");
+        assert_eq!(a_state.load(Ordering::SeqCst), 0, "a's task must stay queued");
+
+        assert!(XTaskQueueDispatch(a, WORK, 0));
+        assert_eq!(a_state.load(Ordering::SeqCst), 1, "a's task should run uncanceled");
+
+        XTaskQueueCloseHandle(b);
+        XTaskQueueCloseHandle(a);
     }
 }
