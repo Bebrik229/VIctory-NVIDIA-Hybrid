@@ -354,7 +354,10 @@ impl Files {
         };
         match (other, self.io) {
             (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
+            (Some(file), Io::Direct) => match read_direct(file, out, offset) {
+                Err(error) if direct_io_can_fallback(&error) => self.first.seek_read(out, offset),
+                result => result,
+            },
             (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
         }
     }
@@ -416,21 +419,48 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
         let mut n = 0;
         // SAFETY: `out` and `overlapped` stay until the read is done, which
         // is waited for.
-        let mut read = unsafe {
+        let read = unsafe {
             ReadFile(file.as_raw_handle(), out.as_mut_ptr(), len, std::ptr::null_mut(), &mut overlapped)
         } != 0;
-        let mut error = std::io::Error::last_os_error();
-        if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
-            // SAFETY: as above.
-            read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
-            error = std::io::Error::last_os_error();
+        if !read {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(code) if code == ERROR_HANDLE_EOF as i32 => return Ok(0),
+                Some(code) if code == ERROR_IO_PENDING as i32 => {}
+                _ => return Err(error),
+            }
         }
-        match error.raw_os_error() {
-            _ if read => Ok(n as usize),
-            Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
-            _ => Err(error),
+        // SAFETY: as above. Query the transferred byte count, waiting only
+        // when the operation is pending. Never consult last-error on success.
+        if unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0 {
+            return Ok(n as usize);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            Ok(0)
+        } else {
+            Err(error)
         }
     })
+}
+
+/// Fall back only for unsupported unbuffered operations, not media errors,
+/// access failures or EOF. Other errors retain the normal retry behavior.
+fn direct_io_can_fallback(error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+    error.raw_os_error().is_some_and(|code| {
+        [ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED].contains(&(code as u32))
+    })
+}
+
+#[test]
+fn direct_io_fallback_is_limited_to_unsupported_operations() {
+    for code in [1, 50, 87] {
+        assert!(direct_io_can_fallback(&std::io::Error::from_raw_os_error(code)));
+    }
+    for code in [5, 23, 38, 1117] {
+        assert!(!direct_io_can_fallback(&std::io::Error::from_raw_os_error(code)));
+    }
 }
 
 /// A read past the file cache: of the whole sectors around the bytes, into
@@ -451,7 +481,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     BUFFER.with_borrow_mut(|buffer| {
         let skip = buffer.as_ptr().align_offset(SECTOR);
         let before = (offset % sector) as usize;
-        let len = (before + out.len()).next_multiple_of(SECTOR).min(MOST);
+        let len = (before + out.len().min(MOST - before)).next_multiple_of(SECTOR);
         let aligned = &mut buffer[skip..skip + len];
         let read = read_overlapped(file, aligned, offset - before as u64)?;
         let n = read.saturating_sub(before).min(out.len());
