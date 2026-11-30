@@ -164,4 +164,24 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
         assert_eq!(used, 44);
     }
+
+    #[test]
+    fn captions_contrast_and_speech_to_text_are_off() {
+        let this: This = &OBJECT;
+        type Set = extern "system" fn(This, u8) -> HRESULT;
+        type Contrast = extern "system" fn(This, *mut u32) -> HRESULT;
+        type Plain = extern "system" fn(This) -> HRESULT;
+        assert_eq!(method::<Set>(&OBJECT, 0x18)(this, 1), S_OK);
+        let mut mode = 7;
+        let contrast = method::<Contrast>(&OBJECT, 0x28);
+        assert_eq!(contrast(this, &mut mode), S_OK);
+        assert_eq!(mode, 0);
+        assert_eq!(contrast(this, std::ptr::null_mut()), S_OK);
+        for slot in [0x30, 0x38, 0x88, 0x90, 0x98, 0xa0] {
+            assert_eq!(
+                method::<Plain>(&OBJECT, slot)(this),
+                crate::modules::xasync::E_NOTIMPL
+            );
+        }
+    }
 }

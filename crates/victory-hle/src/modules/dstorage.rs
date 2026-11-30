@@ -469,9 +469,9 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
 
 type FileRef = *const Instance<File>;
 
-extern "system" fn file_close(this: FileRef) {
-    release(this.cast_mut());
-}
+/// The title's own reference still keeps the instance, and requests in
+/// flight read through it, so the handle is closed by the last release.
+extern "system" fn file_close(_: FileRef) {}
 extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
     use std::os::windows::io::AsRawHandle;
     if out.is_null() {
@@ -1765,13 +1765,11 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+/// The queue's description as the title gives it (`QueueDesc`), then how
+/// many more requests fit and how many until the queue submits itself.
 #[repr(C)]
 struct QueueInfo {
-    source_type: u64,
-    capacity: u16,
-    priority: i8,
-    _pad: [u8; 5],
-    name: *const c_char,
+    desc: QueueDesc,
     empty_slots: u16,
     auto_submit: u16,
 }
@@ -1797,11 +1795,13 @@ extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
     // SAFETY: the title passes a valid pointer.
     unsafe {
         info.write(QueueInfo {
-            source_type: 0,
-            capacity: capacity as u16,
-            priority: 0,
-            _pad: [0; 5],
-            name: std::ptr::null(),
+            desc: QueueDesc {
+                source_type: 0,
+                capacity: capacity as u16,
+                priority: 0,
+                name: std::ptr::null(),
+                unknown: 0,
+            },
             empty_slots: empty as u16,
             auto_submit: until as u16,
         });
@@ -2450,6 +2450,43 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn factory_settings_are_accepted() {
+        let affinity: extern "system" fn(*mut c_void, u64) -> HRESULT = call(factory(), 0x30);
+        let flags: extern "system" fn(*mut c_void, u32) -> HRESULT = call(factory(), 0x38);
+        assert_eq!(affinity(factory(), 0xff), S_OK);
+        assert_eq!(flags(factory(), 1), S_OK);
+    }
+
+    #[test]
+    fn a_closed_file_gives_its_handle_and_is_released_once() {
+        let (_dir, file) = file_with(&pattern(64));
+        let handle: extern "system" fn(*mut c_void, *mut *mut c_void) = call(file, 0x20);
+        let mut raw = std::ptr::null_mut();
+        handle(file, &mut raw);
+        assert!(!raw.is_null());
+        handle(file, std::ptr::null_mut());
+        void(file, 0x18);
+        // SAFETY: still alive, the close took no reference.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.refs.load(Ordering::Relaxed), 1);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        assert_eq!(release(file), 0);
+    }
+
+    #[test]
+    fn a_queue_tells_its_room() {
+        let queue = new_queue(0);
+        let query: extern "system" fn(*mut c_void, *mut QueueInfo) = call(queue, 0x58);
+        query(queue, std::ptr::null_mut());
+        let mut info = std::mem::MaybeUninit::<QueueInfo>::uninit();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: written by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!(std::mem::offset_of!(QueueInfo, empty_slots), 32);
+        assert_eq!(info.desc.capacity, 0x80);
+        assert_eq!((info.empty_slots, info.auto_submit), (0x7f, 0x40));
     }
 
     #[test]
