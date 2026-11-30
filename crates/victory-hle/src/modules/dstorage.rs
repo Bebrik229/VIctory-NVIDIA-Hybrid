@@ -224,10 +224,26 @@ extern "system" fn create_queue(
     let lane = Lane::new(desc.priority, desc.capacity);
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    // SAFETY: the title's name ends in a zero (null tolerated).
+    let name = (!desc.name.is_null()).then(|| unsafe { CStr::from_ptr(desc.name) }.to_owned());
+    let queue = Queue {
+        id,
+        source_type: desc.source_type,
+        priority: desc.priority,
+        name,
+        unknown: desc.unknown,
+    };
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), queue),
     )
+}
+
+extern "system" fn set_cpu_affinity(_: Factory, _mask: u64) -> HRESULT {
+    S_OK
+}
+extern "system" fn set_debug_flags(_: Factory, _flags: u32) -> HRESULT {
+    S_OK
 }
 
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
@@ -265,8 +281,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<3> as *const (),            // 0x18 (2020: queue creation)
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    set_cpu_affinity as *const (),        // 0x30
+    set_debug_flags as *const (),         // 0x38
     set_staging_buffer_size as *const (), // 0x40
     missing::<9> as *const (),
     create_queue as *const (), // 0x50
@@ -460,12 +476,27 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+type FileRef = *const Instance<File>;
+
+/// The title's own reference still keeps the instance, and requests in
+/// flight read through it, so the handle is closed by the last release.
+extern "system" fn file_close(_: FileRef) {}
+extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
+    use std::os::windows::io::AsRawHandle;
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let handle = unsafe { &*this }.state.files.first.as_raw_handle();
+    unsafe { out.write(handle) };
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),      // 0x18
+    file_get_handle as *const (), // 0x20
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -516,9 +547,14 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and what the title asked for
+/// besides the capacity, for [`query`].
 struct Queue {
     id: u64,
+    source_type: u64,
+    priority: i8,
+    name: Option<std::ffi::CString>,
+    unknown: u64,
 }
 
 impl Drop for Queue {
@@ -1743,6 +1779,54 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+/// The queue's description as the title gives it (`QueueDesc`), then how
+/// many more requests fit and how many until the queue submits itself.
+#[repr(C)]
+struct QueueInfo {
+    desc: QueueDesc,
+    empty_slots: u16,
+    auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let queue = &unsafe { &*this }.state;
+    let (capacity, entries, unsubmitted) = scheduler()
+        .map(|s| {
+            let lanes = s.lock();
+            lanes.lanes.get(&queue.id).map_or((0, 0, 0), |l| {
+                (l.capacity, l.entries(), l.unsubmitted.len())
+            })
+        })
+        .unwrap_or((0, 0, 0));
+    // As `queue` counts: one slot stays free, and the queue submits itself
+    // at half its capacity of commands not submitted ([`half_submits`]) or,
+    // without that, only when it is full.
+    let empty = capacity.max(2).saturating_sub(entries + 1);
+    let until = if half_submits() {
+        (capacity / 2).max(1).saturating_sub(unsubmitted)
+    } else {
+        empty
+    };
+    // SAFETY: the title passes a valid pointer.
+    unsafe {
+        info.write(QueueInfo {
+            desc: QueueDesc {
+                source_type: queue.source_type,
+                capacity: capacity as u16,
+                priority: queue.priority,
+                name: queue.name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                unknown: queue.unknown,
+            },
+            empty_slots: empty as u16,
+            auto_submit: until as u16,
+        });
+    }
+}
+
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
@@ -1757,7 +1841,7 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     close as *const (),           // 0x40
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    query as *const (),           // 0x58
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2385,6 +2469,59 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn factory_settings_are_accepted() {
+        let affinity: extern "system" fn(*mut c_void, u64) -> HRESULT = call(factory(), 0x30);
+        let flags: extern "system" fn(*mut c_void, u32) -> HRESULT = call(factory(), 0x38);
+        assert_eq!(affinity(factory(), 0xff), S_OK);
+        assert_eq!(flags(factory(), 1), S_OK);
+    }
+
+    #[test]
+    fn a_closed_file_gives_its_handle_and_is_released_once() {
+        let (_dir, file) = file_with(&pattern(64));
+        let handle: extern "system" fn(*mut c_void, *mut *mut c_void) = call(file, 0x20);
+        let mut raw = std::ptr::null_mut();
+        handle(file, &mut raw);
+        assert!(!raw.is_null());
+        handle(file, std::ptr::null_mut());
+        void(file, 0x18);
+        // SAFETY: still alive, the close took no reference.
+        assert_eq!(unsafe { &*file.cast::<Instance<File>>() }.refs.load(Ordering::Relaxed), 1);
+        let release: extern "system" fn(*mut c_void) -> u32 = call(file, 0x10);
+        assert_eq!(release(file), 0);
+    }
+
+    #[test]
+    fn a_queue_tells_its_room() {
+        let queue = new_queue(0);
+        let query: extern "system" fn(*mut c_void, *mut QueueInfo) = call(queue, 0x58);
+        query(queue, std::ptr::null_mut());
+        let mut info = std::mem::MaybeUninit::<QueueInfo>::uninit();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: written by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!(std::mem::offset_of!(QueueInfo, empty_slots), 32);
+        assert_eq!(
+            (info.desc.source_type, info.desc.capacity, info.desc.priority),
+            (0, 0x80, 0)
+        );
+        // SAFETY: the queue's copy of the name, alive with the queue.
+        assert_eq!(unsafe { CStr::from_ptr(info.desc.name) }, c"test");
+        assert_eq!(info.desc.unknown, 1);
+        // Half submits are off here: the queue submits itself only when full.
+        assert_eq!((info.empty_slots, info.auto_submit), (0x7f, 0x7f));
+        let array = status_array(2);
+        enqueue_status(queue, array, 0);
+        enqueue_status(queue, array, 1);
+        let mut info = std::mem::MaybeUninit::<QueueInfo>::uninit();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: written by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.empty_slots, info.auto_submit), (0x7d, 0x7d));
+        void(queue, 0x40);
     }
 
     #[test]

@@ -95,15 +95,31 @@ extern "system" fn stream_data(
     S_OK
 }
 
+extern "system" fn captions_set(_: This, _enabled: u8) -> HRESULT {
+    S_OK
+}
+extern "system" fn captions_get(_: This, _props: *mut c_void) -> HRESULT {
+    super::xasync::E_NOTIMPL
+}
+extern "system" fn high_contrast(_: This, mode: *mut u32) -> HRESULT {
+    if !mode.is_null() {
+        unsafe { mode.write(0) };
+    }
+    S_OK
+}
+extern "system" fn stt_stub(_: This) -> HRESULT {
+    super::xasync::E_NOTIMPL
+}
+
 static VTABLE: Methods<22> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
-    missing::<3> as *const (),      // 0x18 closed captions
-    missing::<4> as *const (),      // 0x20
-    missing::<5> as *const (),      // 0x28 high contrast
-    missing::<6> as *const (),      // 0x30 speech to text
-    missing::<7> as *const (),      // 0x38
+    captions_set as *const (),      // 0x18
+    captions_get as *const (),      // 0x20
+    high_contrast as *const (),     // 0x28
+    stt_stub as *const (),          // 0x30 speech to text
+    stt_stub as *const (),          // 0x38
     enumerate_voices as *const (),  // 0x40
     create as *const (),            // 0x48
     close as *const (),             // 0x50
@@ -113,10 +129,10 @@ static VTABLE: Methods<22> = Methods([
     close as *const (),             // 0x70 a stream
     stream_size as *const (),       // 0x78
     stream_data as *const (),       // 0x80
-    missing::<17> as *const (),     // 0x88 speech to text
-    missing::<18> as *const (),     // 0x90
-    missing::<19> as *const (),     // 0x98
-    missing::<20> as *const (),     // 0xa0
+    stt_stub as *const (),          // 0x88 speech to text
+    stt_stub as *const (),          // 0x90
+    stt_stub as *const (),          // 0x98
+    stt_stub as *const (),          // 0xa0
     create_stream as *const (),     // 0xa8 from SSML
 ]);
 
@@ -147,5 +163,25 @@ mod tests {
         );
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
         assert_eq!(used, 44);
+    }
+
+    #[test]
+    fn captions_contrast_and_speech_to_text_are_off() {
+        let this: This = &OBJECT;
+        type Set = extern "system" fn(This, u8) -> HRESULT;
+        type Contrast = extern "system" fn(This, *mut u32) -> HRESULT;
+        type Plain = extern "system" fn(This) -> HRESULT;
+        assert_eq!(method::<Set>(&OBJECT, 0x18)(this, 1), S_OK);
+        let mut mode = 7;
+        let contrast = method::<Contrast>(&OBJECT, 0x28);
+        assert_eq!(contrast(this, &mut mode), S_OK);
+        assert_eq!(mode, 0);
+        assert_eq!(contrast(this, std::ptr::null_mut()), S_OK);
+        for slot in [0x30, 0x38, 0x88, 0x90, 0x98, 0xa0] {
+            assert_eq!(
+                method::<Plain>(&OBJECT, slot)(this),
+                crate::modules::xasync::E_NOTIMPL
+            );
+        }
     }
 }
