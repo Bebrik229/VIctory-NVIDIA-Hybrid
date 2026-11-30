@@ -2604,6 +2604,19 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
+                        // Ours: the program's constant table, made with the
+                        // pipeline and kept for the process.
+                        // SAFETY: an open list; the table is never freed.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, stage.code_table);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_REMAP {
                         // Ours (`VICTORY_SLOT_REMAP=1`): virtual-to-physical
                         // descriptor index table for the active view heap.
@@ -3693,10 +3706,41 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // Held from the free-pieces decision until the host texture is
+            // made: it is cut from a free piece or not made at all.
+            let mut only_free = None;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // One that fits in a free piece of the blocks there are is
+                // made all the same: it takes no more of the card. Refused,
+                // a slot the title gave a new texture read zeros for the rest
+                // of the run (Lucia's jumpsuit black: its colour slot null
+                // from the first world frame on, the card over its budget
+                // with 1.3 GB of the blocks free). `VICTORY_FILL_FREE_PIECES=0`:
+                // refused, as before.
+                let fits = !has_its_texture
+                    && fill_free_pieces()
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| match view {
+                        View::Placed(false, resource, desc) => {
+                            crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))
+                                .is_some_and(|len| crate::pool::fits_free(len.next_multiple_of(64 << 10)))
+                        }
+                        _ => false,
+                    });
+                if fits {
+                    only_free = Some(crate::pool::only_free_pieces());
+                    let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            piece_gone = HEAP_TEXTURES_IN_FREE_PIECES_MISSED.load(Ordering::Relaxed),
+                            slot = index,
+                            "a texture is made in a free piece of the blocks although the card has no room for new ones"
+                        );
+                    }
+                }
+                if !has_its_texture && !fits {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -3711,8 +3755,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if fits { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                if n == 1 || n.is_multiple_of(500) && n > 0 {
                     tracing::info!(
                         so_far = n,
                         slot = index,
@@ -3772,6 +3816,13 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            // The piece was gone (another thread took it, or the texture is
+            // larger than it looked): held back as on a full card.
+            if only_free.take().is_some() && texture.is_none() {
+                HEAP_TEXTURES_IN_FREE_PIECES_MISSED.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_held(index, write, frame + most);
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -6437,4 +6488,19 @@ void main() { output.Store(0, a); output.Store(4, b); }
         }
         state.tables_done();
     }
+}
+
+/// Textures picked by index made in free pieces of the blocks while the
+/// card had no room for new ones, since the start.
+static HEAP_TEXTURES_IN_FREE_PIECES: AtomicU64 = AtomicU64::new(0);
+
+/// Of those, the ones whose piece was gone when the texture was made: held back.
+static HEAP_TEXTURES_IN_FREE_PIECES_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a texture picked by index that fits in a free piece of the
+/// texture blocks is made while the card has no room
+/// (`VICTORY_FILL_FREE_PIECES=0`: not, as before).
+fn fill_free_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FREE_PIECES").is_none_or(|v| v != "0"))
 }

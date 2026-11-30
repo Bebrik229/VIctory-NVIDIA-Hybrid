@@ -129,7 +129,7 @@ pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_vi
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_REMAP,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_CODE_TABLE, SLOT_MEMORY, SLOT_REMAP,
     SLOT_REMAP_COUNT, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, slot_remap, view_heap_limit,
@@ -519,6 +519,15 @@ pub struct HostShader {
     /// as (root parameter, descriptor in the table); `u32::MAX` for computed indices,
     /// `None` if unknown/spilled (check every descriptor).
     pub table_reads: Option<Vec<(u8, u32)>>,
+    /// The program's constant table (the code from the first byte it
+    /// reads through `s_getpc_b64` on), in dwords, when the shader reads
+    /// it from the root SRV `t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`]:
+    /// the host puts these dwords in a buffer of its own and binds it
+    /// there. Empty: the shader has no table, or keeps it inside itself
+    /// (`VICTORY_CODE_TABLE_PRIVATE=1`). Part of the shader cache entry
+    /// (`victory-gpu`'s `shader_cache` `encode`/`decode`, written last and
+    /// only when not empty).
+    pub code_table: Vec<u32>,
 }
 
 /// See [`HostShader::table_reads`].
@@ -1421,6 +1430,7 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         table_reads: table_reads(native, p, res),
+        code_table: l.code_table,
     };
     Ok((shader, wave_size))
 }
@@ -2278,6 +2288,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2291,6 +2302,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 table_reads: None,
+                code_table: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2901,6 +2913,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3055,6 +3068,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 table_reads: None,
+                code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3620,6 +3634,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -4179,6 +4194,7 @@ mod barycentric_tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             table_reads: None,
+            code_table: l.code_table,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let magic = [0x1234_5678u32, 0xCAFE_BABE];

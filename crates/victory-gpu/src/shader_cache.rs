@@ -67,6 +67,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            "VICTORY_CODE_TABLE_PRIVATE",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
@@ -304,6 +305,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             }
         }
     }
+    // Last, and only when there is one: entries written before it existed
+    // still read.
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -382,6 +391,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
         Some(reads)
     };
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -393,6 +410,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         table_reads,
+        code_table,
     })
 }
 
@@ -428,6 +446,7 @@ mod tests {
                 shift: 5,
             }],
             table_reads: Some(vec![(1, 0), (1, 3), (2, u32::MAX)]),
+            code_table: vec![7, 0xdead_beef],
         }
     }
 
