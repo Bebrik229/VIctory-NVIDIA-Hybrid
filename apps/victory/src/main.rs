@@ -245,6 +245,9 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // Before anything else can take the address space the title needs.
+            #[cfg(windows)]
+            victory_hle::modules::xmem::reserve_title_spare();
             #[cfg(windows)]
             agility::warn_if_runtime_missing();
             victory_hle::runtime::set_title_args(title_args);
