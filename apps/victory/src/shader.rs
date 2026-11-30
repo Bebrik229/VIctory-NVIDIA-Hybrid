@@ -1,5 +1,7 @@
 //! Survey shader containers: bitcode, console additions and native code.
 
+mod raw_scan;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -42,14 +44,47 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        });
-    out.extend(raw);
+    out.extend(memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| raw_at(data, offset)));
     out
+}
+
+/// The container stored as is at `offset`, if one parses there.
+fn raw_at(data: &[u8], offset: usize) -> Option<Source<'_>> {
+    let data = data.get(offset..)?;
+    Container::parse(data).ok()?;
+    Some(Source::Raw { offset, data })
+}
+
+/// [`sources`], with the raw containers found by `workers` threads: the
+/// same entries in the same order.
+pub(crate) fn parallel_sources(data: &[u8], workers: usize) -> Vec<Source<'_>> {
+    let mut out = Vec::new();
+    if sgd5::is_sgd5(data) {
+        out.extend(sgd5::records(data).map(Source::Packed));
+    }
+    out.extend(raw_scan::find(data, workers, |offset| raw_at(data, offset)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parallel_sources, sources};
+
+    #[test]
+    fn parallel_scan_preserves_boundary_containers_and_hashes() {
+        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let boundary = 64 << 20;
+        let mut data = vec![0; boundary + 128];
+        for at in [8, boundary - 2] {
+            data[at..at + shader.len()].copy_from_slice(shader);
+        }
+        let end = data.len();
+        data[end-4..].copy_from_slice(b"DXBC");
+        let describe = |items: Vec<super::Source<'_>>| items.iter().map(|s| (s.label(), blake3::hash(&s.bytes().unwrap()))).collect::<Vec<_>>();
+        let expected = describe(sources(&data));
+        assert_eq!(expected.len(), 2);
+        assert_eq!(describe(parallel_sources(&data, 4)), expected);
+    }
 }
 
 #[derive(Default)]

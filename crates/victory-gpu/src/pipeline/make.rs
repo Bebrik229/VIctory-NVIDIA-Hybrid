@@ -40,6 +40,8 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Signalled once a worker has made this pipeline: only its own waiters wake.
+    completion: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -313,6 +315,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             reported_pending: AtomicBool::new(false),
@@ -332,7 +335,7 @@ impl Pending {
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
-        let (lock, done) = &DONE;
+        let (lock, done) = &self.completion;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
@@ -366,9 +369,6 @@ pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
 }
-
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -518,7 +518,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
+    let (lock, done) = &p.completion;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
         let rest = left.saturating_sub(started.elapsed());
@@ -837,6 +837,37 @@ mod tests {
         });
         assert!(p.made.get().is_some());
         assert!(!p.reported_pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn completed_pipeline_wakes_its_waiters() {
+        let pending = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        std::thread::scope(|scope| {
+            let (ready, entered) = std::sync::mpsc::channel();
+            let mut waiters = Vec::new();
+            for _ in 0..4 {
+                let ready = ready.clone();
+                let p = &pending;
+                waiters.push(scope.spawn(move || {
+                    let (lock, done) = &p.completion;
+                    let guard = lock.lock().unwrap();
+                    ready.send(()).unwrap();
+                    let (_held, _) =
+                        done.wait_timeout_while(guard, Duration::from_secs(2), |_| p.made.get().is_none()).unwrap();
+                    assert!(matches!(p.made.get(), Some(None)));
+                }));
+            }
+            for _ in 0..4 {
+                entered.recv().unwrap();
+            }
+            other.make();
+            assert!(pending.made.get().is_none());
+            pending.make();
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+        });
     }
 
     #[test]
