@@ -172,27 +172,42 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
 /// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
-/// all that are idle; `=1`: that rule with its two longer times.
+/// kept free for others) leaves 12 % of its budget free, but no more than
+/// 2 GiB of it; else enough to come back to 15 % free, at most 3 GiB (5 s
+/// idle, 1.5 s once less than 5 %, at most 1 GiB, is left).
+/// `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule, all that are
+/// idle; `=1`: that rule with its two longer times.
 ///
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+///
+/// The shares alone (88, 95 and 85 % of the budget) were measured on cards of
+/// 16 GB and less, where they are what this keeps (a budget up to about
+/// 16.7 GiB). On an RTX 5090 the card sat at 88-89 % of a 30 GB budget, 3.5 GB
+/// of it free, and textures went after 5 s idle: 207,087 of them (49 GB) in 25
+/// minutes of driving, each made and uploaded again when the road came back to
+/// it, 50 to 70 ms of a 270 to 440 ms frame (#177).
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
+    const GIB: u64 = 1 << 30;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
-    let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    // A share of the budget, but never more than `free` bytes below it.
+    let line = |percent: u64, free: u64| (budget / 100 * percent).max(budget.saturating_sub(free));
+    let keep_under = line(88, 2 * GIB);
+    let short_from = line(95, GIB);
+    // (Never above `keep_under`: both its share and its cap are lower.)
+    let down_to = line(85, 3 * GIB);
+    if used < keep_under {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    } else if used < short_from {
+        (IDLE_MS, used - down_to)
     } else {
-        (SHORT_MS, used - share(85))
+        (SHORT_MS, used - down_to)
     }
 }
 
@@ -12635,13 +12650,37 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
-        let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        let gib: u64 = 1 << 30;
+        // A 10 GiB budget: the shares, 88 % kept, then down to 85 %.
+        let budget = 10 * gib;
+        let pct = |p: u64| budget / 100 * p;
+        assert_eq!(vram_keep(budget, pct(87)).0, 600_000);
         // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
+        assert_eq!(vram_keep(budget, pct(90)), (5_000, pct(90) - pct(85)));
+        assert_eq!(vram_keep(budget, 12 * gib), (1_500, 12 * gib - pct(85)));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+    }
+
+    /// On a large card the free space kept is capped in bytes (#177): an
+    /// RTX 5090's 30 GB budget with 26.8 GB in use keeps its textures, where
+    /// the shares alone let them go after 5 s.
+    #[test]
+    fn a_large_card_keeps_textures_with_a_few_gigabytes_free() {
+        use super::vram_keep;
+        let gib: u64 = 1 << 30;
+        let mib: u64 = 1 << 20;
+        let budget = 30_257 * mib;
+        assert_eq!(vram_keep(budget, 26_824 * mib).0, 600_000);
+        assert_eq!(vram_keep(budget, budget - 2 * gib - 1).0, 600_000);
+        // Under 2 GiB free: down to 3 GiB free.
+        assert_eq!(vram_keep(budget, budget - gib - gib / 2), (5_000, gib + gib / 2));
+        assert_eq!(vram_keep(budget, budget - gib / 2), (1_500, 2 * gib + gib / 2));
+        // Up to about 16.7 GiB the shares are smaller than the caps: as before.
+        let budget = 16 * gib;
+        let pct = |p: u64| budget / 100 * p;
+        assert_eq!(vram_keep(budget, pct(87)).0, 600_000);
+        assert_eq!(vram_keep(budget, pct(90)), (5_000, pct(90) - pct(85)));
+        assert_eq!(vram_keep(budget, pct(96)), (1_500, pct(96) - pct(85)));
     }
 
     #[test]
