@@ -5104,7 +5104,6 @@ mod tests {
     /// the kernel is not asked (it would refuse); asked guarded, it is.
     #[test]
     fn guarded_view_memory_asked_unguarded_asks_no_kernel() {
-        let _one = crate::watch::one_view_test();
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
 
