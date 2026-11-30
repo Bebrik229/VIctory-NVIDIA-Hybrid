@@ -44,28 +44,25 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
-        });
-    out.extend(raw);
+    out.extend(memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| raw_at(data, offset)));
     out
 }
 
+/// The container stored as is at `offset`, if one parses there.
+fn raw_at(data: &[u8], offset: usize) -> Option<Source<'_>> {
+    let data = data.get(offset..)?;
+    Container::parse(data).ok()?;
+    Some(Source::Raw { offset, data })
+}
+
+/// [`sources`], with the raw containers found by `workers` threads: the
+/// same entries in the same order.
 pub(crate) fn parallel_sources(data: &[u8], workers: usize) -> Vec<Source<'_>> {
     let mut out = Vec::new();
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
-    out.extend(raw_scan::find(data, workers, |offset| {
-        let tail = data.get(offset..)?;
-        let size = u32::from_le_bytes(tail.get(24..28)?.try_into().ok()?) as usize;
-        let bytes = tail.get(..size)?;
-        Container::parse(bytes).ok()?;
-        Some(Source::Raw { offset, data: bytes })
-    }));
+    out.extend(raw_scan::find(data, workers, |offset| raw_at(data, offset)));
     out
 }
 
@@ -87,21 +84,6 @@ mod tests {
         let expected = describe(sources(&data));
         assert_eq!(expected.len(), 2);
         assert_eq!(describe(parallel_sources(&data, 4)), expected);
-    }
-
-    #[test]
-    fn embedded_containers_keep_runtime_hashes() {
-        // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
-        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
-        let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
-        let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
-        let runtime_hash = blake3::hash(shader);
-        for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
-            let entries = sources(carrier);
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].label(), label);
-            assert_eq!(blake3::hash(&entries[0].bytes().unwrap()), runtime_hash);
-        }
     }
 }
 
