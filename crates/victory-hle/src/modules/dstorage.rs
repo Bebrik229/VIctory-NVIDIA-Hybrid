@@ -224,9 +224,18 @@ extern "system" fn create_queue(
     let lane = Lane::new(desc.priority, desc.capacity);
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    // SAFETY: the title's name ends in a zero (null tolerated).
+    let name = (!desc.name.is_null()).then(|| unsafe { CStr::from_ptr(desc.name) }.to_owned());
+    let queue = Queue {
+        id,
+        source_type: desc.source_type,
+        priority: desc.priority,
+        name,
+        unknown: desc.unknown,
+    };
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), queue),
     )
 }
 
@@ -538,9 +547,14 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// A queue object: its lane in the scheduler, and what the title asked for
+/// besides the capacity, for [`query`].
 struct Queue {
     id: u64,
+    source_type: u64,
+    priority: i8,
+    name: Option<std::ffi::CString>,
+    unknown: u64,
 }
 
 impl Drop for Queue {
@@ -1779,28 +1793,33 @@ extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
         return;
     }
     // SAFETY: the title holds a reference to this instance.
-    let id = unsafe { &*this }.state.id;
-    let (capacity, entries) = scheduler()
+    let queue = &unsafe { &*this }.state;
+    let (capacity, entries, unsubmitted) = scheduler()
         .map(|s| {
             let lanes = s.lock();
-            lanes
-                .lanes
-                .get(&id)
-                .map_or((0, 0), |l| (l.capacity, l.entries()))
+            lanes.lanes.get(&queue.id).map_or((0, 0, 0), |l| {
+                (l.capacity, l.entries(), l.unsubmitted.len())
+            })
         })
-        .unwrap_or((0, 0));
-    let empty = capacity.saturating_sub(entries).saturating_sub(1);
-    let half = capacity / 2;
-    let until = half.saturating_sub(entries.min(half));
+        .unwrap_or((0, 0, 0));
+    // As `queue` counts: one slot stays free, and the queue submits itself
+    // at half its capacity of commands not submitted ([`half_submits`]) or,
+    // without that, only when it is full.
+    let empty = capacity.max(2).saturating_sub(entries + 1);
+    let until = if half_submits() {
+        (capacity / 2).max(1).saturating_sub(unsubmitted)
+    } else {
+        empty
+    };
     // SAFETY: the title passes a valid pointer.
     unsafe {
         info.write(QueueInfo {
             desc: QueueDesc {
-                source_type: 0,
+                source_type: queue.source_type,
                 capacity: capacity as u16,
-                priority: 0,
-                name: std::ptr::null(),
-                unknown: 0,
+                priority: queue.priority,
+                name: queue.name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+                unknown: queue.unknown,
             },
             empty_slots: empty as u16,
             auto_submit: until as u16,
@@ -2485,8 +2504,24 @@ mod tests {
         // SAFETY: written by the call.
         let info = unsafe { info.assume_init() };
         assert_eq!(std::mem::offset_of!(QueueInfo, empty_slots), 32);
-        assert_eq!(info.desc.capacity, 0x80);
-        assert_eq!((info.empty_slots, info.auto_submit), (0x7f, 0x40));
+        assert_eq!(
+            (info.desc.source_type, info.desc.capacity, info.desc.priority),
+            (0, 0x80, 0)
+        );
+        // SAFETY: the queue's copy of the name, alive with the queue.
+        assert_eq!(unsafe { CStr::from_ptr(info.desc.name) }, c"test");
+        assert_eq!(info.desc.unknown, 1);
+        // Half submits are off here: the queue submits itself only when full.
+        assert_eq!((info.empty_slots, info.auto_submit), (0x7f, 0x7f));
+        let array = status_array(2);
+        enqueue_status(queue, array, 0);
+        enqueue_status(queue, array, 1);
+        let mut info = std::mem::MaybeUninit::<QueueInfo>::uninit();
+        query(queue, info.as_mut_ptr());
+        // SAFETY: written by the call.
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.empty_slots, info.auto_submit), (0x7d, 0x7d));
+        void(queue, 0x40);
     }
 
     #[test]
