@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
@@ -220,6 +220,15 @@ fn early_budgets() -> (u64, u64) {
         };
         (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
     })
+}
+
+/// Whether the flights in the air are settled before a bake reads title
+/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no).
+///
+/// 2026-11-28: skin with colour noise like TV static at night.
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_none_or(|v| v != "0"))
 }
 
 /// Whether a draw of the title's bake finds the textures it picks by index
@@ -1280,6 +1289,42 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// The last time an exhausted texture queue asked for idle reclamation.
+static LAST_IDLE_RECLAIM: AtomicU64 = AtomicU64::new(0);
+static IDLE_RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn idle_reclaim_due(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= 250
+}
+
+pub(crate) fn request_idle_reclaim() {
+    let now = crate::host::now_ms();
+    let last = LAST_IDLE_RECLAIM.load(Ordering::Relaxed);
+    if idle_reclaim_due(now, last)
+        && LAST_IDLE_RECLAIM
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        IDLE_RECLAIM_REQUESTED.store(true, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_idle_reclaim_request() -> bool {
+    IDLE_RECLAIM_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod idle_reclaim_tests {
+    use super::idle_reclaim_due;
+
+    #[test]
+    fn idle_reclaim_is_throttled_for_250_ms() {
+        assert!(!idle_reclaim_due(249, 0));
+        assert!(idle_reclaim_due(250, 0));
+        assert!(idle_reclaim_due(500, 250));
+        assert!(!idle_reclaim_due(200, 250));
+    }
+}
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -3244,6 +3289,15 @@ impl State {
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                // The flights in the air settled first: with `PLACED_READS` /
+                // `PLACED_ORDER` a submission no longer waits for them, and
+                // `bake_sources` reads the title's constants and records on
+                // the CPU, which flights still in the air may be writing
+                // (colour noise on skin).
+                // `VICTORY_BAKE_SETTLE=0`: not.
+                if bake_settle() {
+                    crate::host::settle_for_fence();
+                }
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
@@ -3459,6 +3513,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        if !room {
+            request_idle_reclaim();
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3596,8 +3653,9 @@ impl State {
             // may fill the texture's memory itself only afterwards, with
             // no descriptor write and nothing from the runtime to tell of
             // it. The host copy then kept what the memory held at the
-            // first look for the rest of the run. The look reads 48 KiB;
-            // only a changed texture is uploaded again.
+            // first look for the rest of the run. The look reads 48 KiB
+            // (all of the texture with `VICTORY_FULL_FINGERPRINT=1`); only
+            // a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
             // One found changed by such a look is looked at in the next frame
             // again: the textures left that change unnoticed are ones the
