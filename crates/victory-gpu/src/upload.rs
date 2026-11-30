@@ -73,7 +73,7 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
     // SAFETY: a fresh allocation; the parameter points at `requirements`,
     // which outlives the call.
-    let at = unsafe {
+    let mut allocate = || unsafe {
         VirtualAlloc2(
             std::ptr::null_mut(),
             std::ptr::null(),
@@ -84,6 +84,12 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
+    let mut at = allocate();
+    // No room: the spare kept for the title lies in this window too.
+    if at == 0 && crate::GIVE_BACK_TITLE_SPARE.get().is_some_and(|give_back| give_back()) {
+        at = allocate();
+        tracing::warn!(len, at = format_args!("{at:#x}"), "no room at first for lists' uploads: the title's spare given back");
+    }
     (at != 0).then_some(at)
 }
 
