@@ -835,6 +835,10 @@ static GIVEN: Mutex<(u64, std::collections::VecDeque<(usize, usize)>)> = Mutex::
 /// [`GIVEN`]'s count, read with no lock.
 static GIVEN_TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const GIVEN_KEPT: usize = 256;
+/// How often the title was told given memory, near a refused range or not:
+/// an asking refused while this moved is not kept, the memory may have been
+/// given between the kernel's answer and the keeping.
+static GIVEN_EVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The MiB of address space a refused range touched, hashed to one bit
 /// each: memory given anywhere else is not put in [`GIVEN`].
@@ -887,13 +891,16 @@ fn refusals_stand() -> u64 {
 /// The title was given memory at `[at, at + len)`: refusals of ranges that
 /// overlap it are asked again.
 fn refusals_given(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::{Relaxed, Release};
+    use std::sync::atomic::Ordering::{Release, SeqCst};
     if len == 0 || !keep_refusals() {
         return;
     }
+    // Counted before [`NEAR`] is read: a refusal being kept now either sees
+    // the count moved or has its bits seen here.
+    GIVEN_EVER.fetch_add(1, SeqCst);
     let mut near = false;
     near_bits(at, at.saturating_add(len), |word, bit| {
-        near = NEAR[word].load(Relaxed) & bit != 0;
+        near = NEAR[word].load(SeqCst) & bit != 0;
         !near
     });
     if !near {
@@ -945,6 +952,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
         return None;
     }
+    let given = GIVEN_EVER.load(std::sync::atomic::Ordering::SeqCst);
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -975,11 +983,18 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             if keep_refusals() {
+                use std::sync::atomic::Ordering::SeqCst;
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
-                    NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                    NEAR[word].fetch_or(bit, SeqCst);
                     true
                 });
-                refusals(|r| r.insert((first, last)));
+                // Kept only if no memory was given since before the kernel
+                // was asked, and with what [`GIVEN`] holds not yet looked
+                // at: memory given from here on takes the refusal out at
+                // the next asking.
+                if GIVEN_EVER.load(SeqCst) == given {
+                    REFUSED.with(|r| r.borrow_mut().2.insert((first, last)));
+                }
             }
             return None;
         }
