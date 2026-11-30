@@ -15,7 +15,7 @@ use victory_shader::{
 };
 use victory_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{MAX_FILE, Source, parallel_sources, sources};
 
 #[derive(Default)]
 struct Tally {
@@ -189,7 +189,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let jobs = parallel_sources(&data, threads);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -299,7 +299,7 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let jobs = parallel_sources(&data, threads);
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {

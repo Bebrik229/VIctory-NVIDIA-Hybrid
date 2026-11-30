@@ -1,5 +1,7 @@
 //! Survey shader containers: bitcode, console additions and native code.
 
+mod raw_scan;
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -50,6 +52,57 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         });
     out.extend(raw);
     out
+}
+
+pub(crate) fn parallel_sources(data: &[u8], workers: usize) -> Vec<Source<'_>> {
+    let mut out = Vec::new();
+    if sgd5::is_sgd5(data) {
+        out.extend(sgd5::records(data).map(Source::Packed));
+    }
+    out.extend(raw_scan::find(data, workers, |offset| {
+        let tail = data.get(offset..)?;
+        let size = u32::from_le_bytes(tail.get(24..28)?.try_into().ok()?) as usize;
+        let bytes = tail.get(..size)?;
+        Container::parse(bytes).ok()?;
+        Some(Source::Raw { offset, data: bytes })
+    }));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parallel_sources, sources};
+
+    #[test]
+    fn parallel_scan_preserves_boundary_containers_and_hashes() {
+        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let boundary = 64 << 20;
+        let mut data = vec![0; boundary + 128];
+        for at in [8, boundary - 2] {
+            data[at..at + shader.len()].copy_from_slice(shader);
+        }
+        let end = data.len();
+        data[end-4..].copy_from_slice(b"DXBC");
+        let describe = |items: Vec<super::Source<'_>>| items.iter().map(|s| (s.label(), blake3::hash(&s.bytes().unwrap()))).collect::<Vec<_>>();
+        let expected = describe(sources(&data));
+        assert_eq!(expected.len(), 2);
+        assert_eq!(describe(parallel_sources(&data, 4)), expected);
+    }
+
+    #[test]
+    fn embedded_containers_keep_runtime_hashes() {
+        // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
+        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
+        let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
+        let runtime_hash = blake3::hash(shader);
+        for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
+            let entries = sources(carrier);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].label(), label);
+            assert_eq!(blake3::hash(&entries[0].bytes().unwrap()), runtime_hash);
+        }
+    }
 }
 
 #[derive(Default)]
