@@ -77,9 +77,15 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_CARD_BUFFERS_MIN_KB", label: "CARD COMPARES FROM (KB)", values: &[("64", "64"), ("1024", "1024")], live: false },
     Item { var: "VICTORY_PORT_CONSTANTS", label: "CONSTANTS HEAP IN PLACE", values: &[("0", "OFF"), ("1", "ON (SLOWER HERE)")], live: false },
 ];
-/// The lines after the settings.
-const ACTIONS: [&str; 4] =
-    ["SAVE AND RESTART NOW", "SAVE FOR NEXT START", "RESET ALL TO LAUNCHER DEFAULTS", "CLOSE"];
+/// The lines after the settings; the three that save are the last.
+const ACTIONS: [&str; 5] =
+    ["RESET ALL TO LAUNCHER DEFAULTS", "CLOSE", "SAVE AND CLOSE GAME", "SAVE AND RESTART NOW", "SAVE FOR NEXT START"];
+/// The line that sets every setting back (CLOSE follows it), and the lines that save: and
+/// close the game, and start it again, and no more.
+const RESET: usize = 0;
+const SAVE_QUIT: usize = 2;
+const SAVE_RESTART: usize = 3;
+const SAVE_NEXT: usize = 4;
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
@@ -533,15 +539,28 @@ impl Menu {
                 VK_RIGHT if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change_and_save(self.at, 1),
                 VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
+                    SAVE_RESTART => {
                         if self.save() {
                             self.restart();
                         }
                     }
-                    1 => {
+                    SAVE_NEXT => {
                         self.save();
                     }
-                    2 => self.reset(),
+                    SAVE_QUIT => {
+                        if self.save() {
+                            tracing::info!("settings menu: saved, closing the game");
+                            // Ended at once, as a restart ends it.
+                            // SAFETY: this process, with nothing of its own left to save.
+                            #[cfg(windows)]
+                            unsafe {
+                                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                                TerminateProcess(GetCurrentProcess(), 0);
+                            }
+                            std::process::exit(0);
+                        }
+                    }
+                    RESET => self.reset(),
                     _ => {
                         crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
                         tracing::info!("settings menu: closed");
@@ -692,6 +711,17 @@ mod tests {
                 assert_eq!(lines[n - 1], REPO);
             }
         }
+    }
+
+    #[test]
+    fn the_save_lines_are_the_last_and_each_action_has_its_line() {
+        assert_eq!(ACTIONS[RESET], "RESET ALL TO LAUNCHER DEFAULTS");
+        assert_eq!(ACTIONS[RESET + 1], "CLOSE");
+        assert_eq!(ACTIONS[SAVE_QUIT], "SAVE AND CLOSE GAME");
+        assert_eq!(ACTIONS[SAVE_RESTART], "SAVE AND RESTART NOW");
+        assert_eq!(ACTIONS[SAVE_NEXT], "SAVE FOR NEXT START");
+        assert_eq!(SAVE_NEXT, ACTIONS.len() - 1);
+        assert!(ACTIONS[SAVE_QUIT..].iter().all(|a| a.starts_with("SAVE")));
     }
 
     #[test]
