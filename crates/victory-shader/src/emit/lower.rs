@@ -3818,10 +3818,10 @@ impl<'a> Lower<'a> {
     /// ...) that structurisation took for a lane mask computes, where its
     /// operands are numbers: constants, root constants, values lowered as
     /// numbers (a join of a mask and data, `phis`), or such operations
-    /// again. Computed in the current block, which their definitions
-    /// dominate. Only with console lanes, where a mask joined as data is the
+    /// again. Computed in `at`, a block their definitions dominate: the
+    /// current one, or the edge a join takes the number from. Only with console lanes, where a mask joined as data is the
     /// console's number. None where an operand is a lane mask.
-    fn mask_op_on_numbers(&mut self, v: Value, depth: u32) -> Option<V> {
+    fn mask_op_on_numbers(&mut self, v: Value, at: usize, depth: u32) -> Option<V> {
         if let Some(&Val::I32(x)) = self.vals.get(&v) {
             // (A join read so is lowered as the number its paths bring.)
             if self.phi_at.contains_key(&v) {
@@ -3857,7 +3857,7 @@ impl<'a> Lower<'a> {
             let n = match *o {
                 Operand::Scalar { code, .. } if code != NULL => {
                     let r = inst.read(Reg::S(code))?;
-                    self.mask_op_on_numbers(r, depth + 1)?
+                    self.mask_op_on_numbers(r, at, depth + 1)?
                 }
                 Operand::Scalar { .. } => self.s.m.i32(0),
                 Operand::Literal(k) => self.s.m.i32(k),
@@ -3866,7 +3866,7 @@ impl<'a> Lower<'a> {
             };
             xs.push(n);
         }
-        let c = self.cur;
+        let c = at;
         let ones = self.s.m.i32(u32::MAX);
         let not = |l: &mut Self, a: V| l.s.m.bin(c, Bin::Xor, a, ones);
         let r = match (op, &xs[..]) {
@@ -3903,6 +3903,12 @@ impl<'a> Lower<'a> {
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
+        self.mask_dword_at(v, self.cur)
+    }
+
+    /// [`Self::mask_dword`], where a number recovered from mask operations
+    /// on numbers is computed in `at`.
+    fn mask_dword_at(&mut self, v: Value, at: usize) -> Result<V, Why> {
         let (lo, high) = match self.x.st.highs.get(&v) {
             Some(&lo) => (lo, true),
             None => (v, false),
@@ -3918,7 +3924,7 @@ impl<'a> Lower<'a> {
         if !self.x.st.active.contains(&lo) && !whole {
             // Only recover scalar numeric operations, never invent missing lanes.
             if !high && MASK_OPS_ON_NUMBERS.get()
-                && let Some(x) = self.mask_op_on_numbers(lo, 0)
+                && let Some(x) = self.mask_op_on_numbers(lo, at, 0)
             {
                 return Ok(x);
             }
@@ -13567,7 +13573,8 @@ impl<'a> Lower<'a> {
                             && self.mask_data == MaskData::Console
                             && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
                     {
-                        match self.mask_dword(arg) {
+                        // (a number recovered from mask operations: on this edge)
+                        match self.mask_dword_at(arg, qb) {
                             Ok(x) => x,
                             Err(why) => return Err(Stop::Retry(phi.value, why)),
                         }
