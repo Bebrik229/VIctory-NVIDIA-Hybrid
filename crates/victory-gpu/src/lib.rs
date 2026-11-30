@@ -117,6 +117,11 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// scripted keys too (its own thread only sees the real keyboard).
 pub static SCRIPTED_KEYS: std::sync::OnceLock<fn() -> Vec<u8>> = std::sync::OnceLock::new();
 
+/// Gives back address space the HLE memory module keeps spare in the title's
+/// window (whether it had any): set by that module, asked when the renderer
+/// finds no room there for its own memory.
+pub static GIVE_BACK_TITLE_SPARE: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
 #[cfg(windows)]
 pub use host::on_failure;
 

@@ -121,6 +121,8 @@ pub fn reserve_title_spare() {
         return;
     }
     *TITLE_SPARE.lock().unwrap_or_else(|e| e.into_inner()) = at as usize;
+    // The renderer's own memory lies in the same window: it may have the spare too.
+    let _ = victory_gpu::GIVE_BACK_TITLE_SPARE.set(release_title_spare);
     tracing::info!(mb, at = format_args!("{at:p}"), "address space kept for the title (VICTORY_TITLE_SPARE_MB)");
 }
 
